@@ -1022,9 +1022,11 @@ impl NautilusWindow {
                                                 .when_some(git_sum, |icon_wrap, gs| {
                                                     let ahead = gs.ahead;
                                                     let behind = gs.behind;
+                                                    let dirty = gs.dirty_total();
                                                     let git_ahead_green = 0x8ff0a4u32;
                                                     let git_behind_pink = 0xff8fa3u32;
-                                                    icon_wrap.when(ahead > 0 || behind > 0, |iw| {
+                                                    let git_dirty_amber = 0xe5a50au32;
+                                                    icon_wrap.when(ahead > 0 || behind > 0 || dirty > 0, |iw| {
                                                         iw.child(
                                                             div()
                                                                 .absolute()
@@ -1052,6 +1054,13 @@ impl NautilusWindow {
                                                                         div()
                                                                             .text_color(rgb(git_behind_pink))
                                                                             .child(format!("-{behind}")),
+                                                                    )
+                                                                })
+                                                                .when(dirty > 0, |row| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .text_color(rgb(git_dirty_amber))
+                                                                            .child(format!("•{dirty}")),
                                                                     )
                                                                 }),
                                                         )
@@ -1468,12 +1477,14 @@ impl NautilusWindow {
                                             .when(is_git, |el| {
                                                 let git_ahead_green = 0x8ff0a4u32;
                                                 let git_behind_pink = 0xff8fa3u32;
+                                                let git_dirty_amber = 0xe5a50au32;
                                                 let branch_lbl = git_sum
                                                     .as_ref()
                                                     .map(|gs| gs.branch.to_string())
                                                     .unwrap_or_else(|| "git".to_string());
                                                 let ahead = git_sum.as_ref().map_or(0, |gs| gs.ahead);
                                                 let behind = git_sum.as_ref().map_or(0, |gs| gs.behind);
+                                                let dirty = git_sum.as_ref().map_or(0, |gs| gs.dirty_total());
                                                 el.child(
                                                     div()
                                                         .px(px(6.0))
@@ -1501,6 +1512,14 @@ impl NautilusWindow {
                                                                     .font_weight(gpui::FontWeight::BOLD)
                                                                     .text_color(rgb(git_behind_pink))
                                                                     .child(format!("-{behind}")),
+                                                            )
+                                                        })
+                                                        .when(dirty > 0, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(rgb(git_dirty_amber))
+                                                                    .child(format!("•{dirty}")),
                                                             )
                                                         }),
                                                 )
