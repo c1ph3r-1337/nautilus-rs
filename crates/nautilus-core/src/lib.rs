@@ -15,7 +15,16 @@ pub use archive::{
 pub use entry::{
     DirSnapshot, EntryFlags, FileEntry, MimeCategory, SortColumn, SortSpec, format_bytes, nat_cmp,
 };
-pub use git::{GitRepoInfo, inspect_git_repo, is_git_repo};
+pub use git::{
+    GitBackupFile, GitCommitEntry, GitDashboardData, GitFileChange, GitFolderSummary, GitRepoInfo,
+    GitStashEntry, find_git_root, git_backup_dir_for, git_checkout_branch, git_commit,
+    git_create_archive_backup, git_create_branch, git_create_bundle_backup, git_create_tag,
+    git_delete_branch, git_diff_file, git_discard_path, git_fetch, git_init, git_merge_branch,
+    git_pull, git_push, git_revert_commit, git_set_remote, git_show_commit, git_stage_all,
+    git_stage_path, git_stash_apply, git_stash_drop, git_stash_pop, git_stash_push, git_sync,
+    git_unstage_all, git_unstage_path, inspect_git_repo, inspect_git_status_full,
+    inspect_git_summary, is_git_repo, list_git_backups, load_git_dashboard,
+};
 pub use locker::{VAULT_FILE_NAME, is_folder_locked, lock_folder, unlock_folder};
 pub use ops::{
     ConflictAction, ConflictPrompt, JobKind, JobProgress, UndoAction, UndoStack,

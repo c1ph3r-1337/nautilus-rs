@@ -1,4 +1,6 @@
-use crate::state::{ActiveModal, ActivePopover, GridZoom, Location, PreviewContent, SearchMode};
+use crate::state::{
+    ActiveModal, ActivePopover, GitModalTab, GridZoom, Location, PreviewContent, SearchMode,
+};
 use crate::views::format_timestamp;
 use crate::window::{NautilusWindow, render_symbolic_icon};
 use gpui::{
@@ -50,7 +52,7 @@ impl NautilusWindow {
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         };
 
-        let item_row = |id: (&'static str, usize), label: &'static str, shortcut: &'static str| {
+        let item_row = |id: (&'static str, usize), label: &str, shortcut: &'static str| {
             div()
                 .id(id)
                 .w_full()
@@ -63,10 +65,18 @@ impl NautilusWindow {
                 .justify_between()
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .child(div().text_size(px(13.0)).text_color(rgb(fg)).child(label))
+                .child(div().text_size(px(13.0)).text_color(rgb(fg)).child(label.to_string()))
                 .when(!shortcut.is_empty(), |r| {
                     r.child(div().text_size(px(11.0)).text_color(rgb(muted)).child(shortcut))
                 })
+        };
+
+        let paste_label: String = if self.clipboard.paths.is_empty() {
+            "Paste".to_string()
+        } else if self.clipboard.is_cut {
+            format!("Move Here ({})", self.clipboard.paths.len())
+        } else {
+            format!("Paste ({})", self.clipboard.paths.len())
         };
 
         let popover_node = match pop {
@@ -162,10 +172,13 @@ impl NautilusWindow {
                                 )),
                             )
                             .child(
-                                item_row(("fm", 1), "Paste", "Ctrl+V").on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_popover = None;
-                                    this.paste_into_current(cx);
-                                })),
+                                item_row(("fm", 1), &paste_label, "Ctrl+V").on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.active_popover = None;
+                                        this.focus_handle.focus(window, cx);
+                                        this.paste_into_current(cx);
+                                    },
+                                )),
                             )
                             .child(
                                 item_row(("fm", 2), "Select All", "Ctrl+A").on_click(cx.listener(|this, _, _, cx| {
@@ -214,80 +227,190 @@ impl NautilusWindow {
                     .into_any_element()
             }
 
-            ActivePopover::GitDetails(git) => div()
-                .absolute()
-                .right(px(110.0))
-                .top(px(48.0))
-                .child(
+            ActivePopover::GitDetails(git) => {
+                let sum_opt = self.active_git_summary.clone();
+                let repo_dir = sum_opt
+                    .as_ref()
+                    .map(|s| s.repo_root.clone())
+                    .or_else(|| self.tab().location.as_path().cloned())
+                    .unwrap_or_else(|| self.user_dirs.home.clone());
+                let warn_amber = 0xe5a50au32;
+                let sync_status = match &sum_opt {
+                    Some(s) if !s.has_upstream && s.has_commits => {
+                        "Local commits not pushed yet (no upstream)".to_string()
+                    }
+                    Some(s) if s.ahead > 0 && s.behind > 0 => {
+                        format!("{} ahead, {} behind remote", s.ahead, s.behind)
+                    }
+                    Some(s) if s.ahead > 0 => format!("{} commit(s) ahead (not pushed)", s.ahead),
+                    Some(s) if s.behind > 0 => format!("{} commit(s) behind remote", s.behind),
+                    Some(s) if !s.has_commits => "Empty repository (no commits yet)".to_string(),
+                    Some(_) => "Up to date with remote".to_string(),
+                    None => "Checking remote status…".to_string(),
+                };
+                let dirty_line = sum_opt.as_ref().map(|s| {
+                    format!(
+                        "{} staged · {} modified · {} untracked",
+                        s.staged, s.modified, s.untracked
+                    )
+                });
+
+                let d_sync = repo_dir.clone();
+                let d_push = repo_dir.clone();
+                let d_pull = repo_dir.clone();
+                let d_fetch = repo_dir.clone();
+                let d_backup = repo_dir.clone();
+                let d_center = repo_dir;
+
+                let quick_btn = |id: &'static str, lbl: &'static str, is_primary: bool| {
                     div()
-                        .w(px(330.0))
-                        .p(px(14.0))
-                        .rounded(px(12.0))
-                        .bg(bg)
-                        .shadow_lg()
+                        .id(id)
+                        .flex_1()
+                        .h(px(30.0))
+                        .rounded(px(7.0))
+                        .bg(if is_primary {
+                            rgb(accent)
+                        } else {
+                            rgba((fg << 8) | 0x10)
+                        })
                         .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(render_symbolic_icon("git-branch-symbolic", 15.0, accent))
-                                .child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(rgb(fg))
-                                        .child(format!("Git Repository ({})", git.branch)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .child(git_detail_row("HEAD Commit", git.head_sha.to_string(), muted, fg))
-                                .when(!git.last_commit_msg.is_empty(), |c| {
-                                    c.child(git_detail_row(
-                                        "Last Message",
-                                        git.last_commit_msg.to_string(),
-                                        muted,
-                                        fg,
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(if is_primary { self.theme.accent_fg } else { fg }))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.86))
+                        .child(lbl)
+                };
+
+                div()
+                    .absolute()
+                    .right(px(110.0))
+                    .top(px(48.0))
+                    .child(
+                        div()
+                            .w(px(360.0))
+                            .p(px(14.0))
+                            .rounded(px(12.0))
+                            .bg(bg)
+                            .shadow_lg()
+                            .occlude()
+                            .cursor(CursorStyle::Arrow)
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(render_symbolic_icon("git-branch-symbolic", 15.0, accent))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.0))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgb(fg))
+                                                    .child(format!("Git ({})", git.branch)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(muted))
+                                            .child(git.head_sha.to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgba((if sum_opt.as_ref().is_some_and(|s| s.is_unpushed()) {
+                                        warn_amber
+                                    } else {
+                                        accent
+                                    } << 8) | 0x1a))
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if sum_opt.as_ref().is_some_and(|s| s.is_unpushed()) {
+                                        warn_amber
+                                    } else {
+                                        fg
+                                    }))
+                                    .child(sync_status),
+                            )
+                            .when_some(dirty_line, |c, dl| {
+                                c.child(div().text_size(px(12.0)).text_color(rgb(muted)).child(dl))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .when(!git.last_commit_msg.is_empty(), |c| {
+                                        c.child(git_detail_row(
+                                            "Last Message",
+                                            git.last_commit_msg.to_string(),
+                                            muted,
+                                            fg,
+                                        ))
+                                    })
+                                    .when_some(git.remote_url.clone(), |c, u| {
+                                        c.child(git_detail_row("Remote (origin)", u.to_string(), muted, fg))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.0))
+                                    .child(quick_btn("gp-sync", "Sync", true).on_click(cx.listener(
+                                        move |this, _, _, cx| this.git_action_sync(d_sync.clone(), cx),
+                                    )))
+                                    .child(quick_btn("gp-push", "Push", false).on_click(cx.listener(
+                                        move |this, _, _, cx| this.git_action_push(d_push.clone(), cx),
+                                    )))
+                                    .child(quick_btn("gp-pull", "Pull", false).on_click(cx.listener(
+                                        move |this, _, _, cx| this.git_action_pull(d_pull.clone(), cx),
+                                    )))
+                                    .child(quick_btn("gp-fetch", "Fetch", false).on_click(cx.listener(
+                                        move |this, _, _, cx| this.git_action_fetch(d_fetch.clone(), cx),
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.0))
+                                    .child(quick_btn("gp-backup", "Backup (.bundle)", false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.git_action_bundle_backup(d_backup.clone(), cx);
+                                        }),
                                     ))
-                                })
-                                .when(!git.last_commit_author.is_empty(), |c| {
-                                    c.child(git_detail_row(
-                                        "Author",
-                                        git.last_commit_author.to_string(),
-                                        muted,
-                                        fg,
-                                    ))
-                                })
-                                .child(git_detail_row(
-                                    "Tracked Files",
-                                    format!("{}", git.tracked_files),
-                                    muted,
-                                    fg,
-                                ))
-                                .when_some(git.remote_url.clone(), |c, u| {
-                                    c.child(git_detail_row("Remote (origin)", u.to_string(), muted, fg))
-                                })
-                                .when(!git.local_branches.is_empty(), |c| {
-                                    let joined: String = git
-                                        .local_branches
-                                        .iter()
-                                        .take(6)
-                                        .map(|b| b.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    c.child(git_detail_row("Branches", joined, muted, fg))
-                                }),
-                        ),
-                )
-                .into_any_element(),
+                                    .child(quick_btn("gp-center", "Git Center...", false).on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_git_manager(
+                                                d_center.clone(),
+                                                GitModalTab::Changes,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .into_any_element()
+            }
 
             ActivePopover::SortMenu => {
                 let zoom = self.prefs.grid_zoom;
@@ -509,6 +632,7 @@ impl NautilusWindow {
                     .map(|e| e.resolve_path(&self.tab().snapshot.dir));
                 let target_is_dir = target_entry.as_ref().is_some_and(|e| e.is_dir());
                 let target_is_locked = target_entry.as_ref().is_some_and(|e| e.is_locked());
+                let target_is_git = target_entry.as_ref().is_some_and(|e| e.is_git_repo());
                 let target_name = target_entry
                     .as_ref()
                     .map(|e| e.name.to_string())
@@ -524,9 +648,27 @@ impl NautilusWindow {
                     && target_path
                         .as_ref()
                         .is_some_and(|p| self.is_session_vault_dir(p));
+                let git_ctx_dir = if target_is_git && !target_is_locked {
+                    target_path.clone()
+                } else if target_display_idx.is_none() && self.tab().git_info.is_some() {
+                    self.tab().location.as_path().cloned()
+                } else {
+                    None
+                };
+                let can_git_init = target_is_dir && !target_is_locked && !target_is_git && !is_trash;
+                let git_ctx_sum = git_ctx_dir
+                    .as_ref()
+                    .and_then(|d| self.git_summaries.get(d))
+                    .cloned();
 
                 let mut row_count = 2usize; // Open in Terminal + Properties
                 let mut sep_count = 1usize; // Divider before Properties
+                if git_ctx_dir.is_some() {
+                    sep_count += 1;
+                    row_count += 5; // Git Center, Sync, Push, Pull, Bundle Backup
+                } else if can_git_init {
+                    row_count += 1;
+                }
                 if target_display_idx.is_some() {
                     row_count += 1; // Open
                     if !target_is_dir {
@@ -656,16 +798,18 @@ impl NautilusWindow {
                                 m.child(div().my(px(4.0)).mx(px(6.0)).h(px(1.0)).bg(sep))
                                     .child(
                                         item_row(("cm", 1), "Cut", "Ctrl+X").on_click(cx.listener(
-                                            |this, _, _, cx| {
+                                            |this, _, window, cx| {
                                                 this.active_popover = None;
+                                                this.focus_handle.focus(window, cx);
                                                 this.copy_selected(true, cx);
                                             },
                                         )),
                                     )
                                     .child(
                                         item_row(("cm", 2), "Copy", "Ctrl+C").on_click(cx.listener(
-                                            |this, _, _, cx| {
+                                            |this, _, window, cx| {
                                                 this.active_popover = None;
+                                                this.focus_handle.focus(window, cx);
                                                 this.copy_selected(false, cx);
                                             },
                                         )),
@@ -773,11 +917,72 @@ impl NautilusWindow {
                                             },
                                             "Del",
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             this.active_popover = None;
+                                            this.focus_handle.focus(window, cx);
                                             this.trash_selected(cx);
                                         })),
                                     )
+                            })
+                            .when_some(git_ctx_dir, |m, gd| {
+                                let gd_center = gd.clone();
+                                let gd_sync = gd.clone();
+                                let gd_push = gd.clone();
+                                let gd_pull = gd.clone();
+                                let gd_backup = gd;
+                                let push_lbl = match git_ctx_sum {
+                                    Some(ref s) if !s.has_upstream && s.has_commits => {
+                                        "Git Push (Not pushed)".to_string()
+                                    }
+                                    Some(ref s) if s.ahead > 0 => format!("Git Push (↑{})", s.ahead),
+                                    _ => "Git Push".to_string(),
+                                };
+                                m.child(div().my(px(4.0)).mx(px(6.0)).h(px(1.0)).bg(sep))
+                                    .child(
+                                        item_row(("cm", 30), "Git Center (History & Commit)...", "").on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_git_manager(
+                                                    gd_center.clone(),
+                                                    GitModalTab::Changes,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        item_row(("cm", 31), "Git Sync (Pull & Push)", "").on_click(cx.listener(
+                                            move |this, _, _, cx| this.git_action_sync(gd_sync.clone(), cx),
+                                        )),
+                                    )
+                                    .child(
+                                        item_row(("cm", 32), &push_lbl, "").on_click(cx.listener(
+                                            move |this, _, _, cx| this.git_action_push(gd_push.clone(), cx),
+                                        )),
+                                    )
+                                    .child(
+                                        item_row(("cm", 33), "Git Pull", "").on_click(cx.listener(
+                                            move |this, _, _, cx| this.git_action_pull(gd_pull.clone(), cx),
+                                        )),
+                                    )
+                                    .child(
+                                        item_row(("cm", 34), "Git Backup (.bundle)", "").on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.git_action_bundle_backup(gd_backup.clone(), cx);
+                                            },
+                                        )),
+                                    )
+                            })
+                            .when(can_git_init, |m| {
+                                m.when_some(target_path.clone(), |m, p| {
+                                    m.child(
+                                        item_row(("cm", 35), "Initialize Git Repository", "").on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.git_action_init(p.clone(), cx);
+                                            }),
+                                        ),
+                                    )
+                                })
                             })
                             .when(target_display_idx.is_none(), |m| {
                                 m.child(div().my(px(4.0)).mx(px(6.0)).h(px(1.0)).bg(sep))
@@ -789,19 +994,21 @@ impl NautilusWindow {
                                         ),
                                     )
                                     .child(
-                                        item_row(("cm", 11), "Paste", "Ctrl+V").on_click(cx.listener(
-                                            |this, _, _, cx| {
+                                        item_row(("cm", 11), &paste_label, "Ctrl+V").on_click(cx.listener(
+                                            |this, _, window, cx| {
                                                 this.active_popover = None;
+                                                this.focus_handle.focus(window, cx);
                                                 this.paste_into_current(cx);
                                             },
                                         )),
                                     )
                                     .child(
                                         item_row(("cm", 12), "Select All", "Ctrl+A").on_click(cx.listener(
-                                            |this, _, _, cx| {
+                                            |this, _, window, cx| {
                                                 let n = this.tab().visible_count();
                                                 this.tab_mut().selected = (0..n).collect();
                                                 this.active_popover = None;
+                                                this.focus_handle.focus(window, cx);
                                                 cx.notify();
                                             },
                                         )),
@@ -2382,6 +2589,8 @@ impl NautilusWindow {
                 modal_shell("File Conflict", 450.0, body)
             }
 
+            ActiveModal::GitManager(gm) => self.render_git_manager_modal(gm, _window, cx),
+
             ActiveModal::Preferences => {
                 let row = |id: &'static str, label: &'static str, enabled: bool| {
                     div()
@@ -2505,7 +2714,7 @@ impl NautilusWindow {
                     ("Type-to-Search / Preview", "Type / Space"),
                     ("New Folder / Rename", "Ctrl+Shift+N / F2"),
                     ("Toggle Hidden / Sidebar", "Ctrl+H / F9"),
-                    ("Copy / Cut / Paste / Undo", "Ctrl+C / X / V / Z"),
+                    ("Copy / Cut / Paste / Undo / Redo", "Ctrl+C / X / V / Z / Shift+Z"),
                     ("Trash / Permanent Delete", "Del / Shift+Del"),
                     ("Properties / Refresh", "Alt+Enter / F5"),
                     ("Zoom In / Out / Reset", "Ctrl++ / Ctrl+- / Ctrl+0"),
@@ -2626,8 +2835,9 @@ impl NautilusWindow {
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(accent))
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.toast = None;
+                                    this.focus_handle.focus(window, cx);
                                     this.handle_undo(cx);
                                 }))
                                 .child("Undo"),

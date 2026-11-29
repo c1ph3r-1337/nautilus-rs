@@ -10,6 +10,7 @@ use gpui::{
 };
 use nautilus_core::{FileEntry, SortColumn, format_bytes};
 use nautilus_xdg::{IconIndex, PortalChooserKind, folder_asset_path};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -317,6 +318,81 @@ impl NautilusWindow {
                         .text_size(px(12.0))
                         .text_color(rgb(fg))
                         .child(status),
+                )
+            })
+            // Clipboard Status Pill (shows active Cut/Copy queue + 1-click Paste / Clear)
+            .when(!self.clipboard.paths.is_empty() && self.chooser.is_none(), |el| {
+                let n = self.clipboard.paths.len();
+                let is_cut = self.clipboard.is_cut;
+                let bottom_px = if tab.selected.is_empty() { 14.0 } else { 46.0 };
+                let icon_name = if is_cut {
+                    "edit-cut-symbolic"
+                } else {
+                    "edit-copy-symbolic"
+                };
+                let label = if is_cut {
+                    format!("{n} cut — Ctrl+V to move here")
+                } else {
+                    format!("{n} copied — Ctrl+V to paste")
+                };
+                let action_btn_label = if is_cut { "Move Here" } else { "Paste Here" };
+
+                el.child(
+                    div()
+                        .id("clipboard-status-pill")
+                        .absolute()
+                        .left(px(14.0))
+                        .bottom(px(bottom_px))
+                        .h(px(36.0))
+                        .px(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(self.theme.card_bg))
+                        .shadow_lg()
+                        .occlude()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(render_symbolic_icon(icon_name, 13.0, accent))
+                        .child(div().text_size(px(12.0)).text_color(rgb(fg)).child(label))
+                        .when(tab.location.as_path().is_some(), |b| {
+                            b.child(
+                                div()
+                                    .id("clip-paste-btn")
+                                    .px(px(9.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(accent))
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(self.theme.accent_fg))
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.88))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        this.paste_into_current(cx);
+                                    }))
+                                    .child(action_btn_label),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("clip-clear-btn")
+                                .size(px(20.0))
+                                .rounded_full()
+                                .bg(rgba((fg << 8) | 0x12))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hover))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.focus_handle.focus(window, cx);
+                                    this.clear_clipboard(cx);
+                                }))
+                                .child(render_symbolic_icon("window-close-symbolic", 10.0, fg)),
+                        ),
                 )
             })
             // Bottom-right Type-to-Search / Search Status Box (shown on direct typing without top search bar)
@@ -646,6 +722,7 @@ impl NautilusWindow {
         let badge_bg = rgb(self.theme.card_bg);
         let folder_color = self.effective_folder_color();
         let accent = self.theme.accent;
+        let accent_fg = self.theme.accent_fg;
         let chip_bg = self.theme.card_bg;
 
         let scroll_handle = self.tab().scroll_handle.clone();
@@ -722,6 +799,8 @@ impl NautilusWindow {
                         let parent_dir = tab.snapshot.dir.as_ref();
                         let selected_drag_paths: Option<Arc<[PathBuf]>> =
                             (!tab.selected.is_empty()).then(|| this.selected_paths_arc());
+                        let clip_set: HashSet<&PathBuf> = this.clipboard.paths.iter().collect();
+                        let clip_is_cut = this.clipboard.is_cut;
                         let icon_idx = this.icon_index.read();
 
                         for row_idx in range {
@@ -735,7 +814,19 @@ impl NautilusWindow {
                                 };
                                 let is_selected = tab.selected.contains(&display_idx);
                                 let entry_path = entry.resolve_path(parent_dir);
+                                let in_clipboard = clip_set.contains(&entry_path);
+                                let is_cut_item = in_clipboard && clip_is_cut;
+                                let is_copied_item = in_clipboard && !clip_is_cut;
                                 let is_drop_dir = entry.is_dir() && !entry.is_locked();
+                                let git_sum = entry
+                                    .is_git_repo()
+                                    .then(|| this.git_summaries.get(&entry_path))
+                                    .flatten()
+                                    .cloned();
+                                let file_git_ch = (!entry.is_dir())
+                                    .then(|| this.active_git_changes.get(&entry_path))
+                                    .flatten()
+                                    .cloned();
 
                                 let icon_el = if entry.is_dir() {
                                     let kind = IconIndex::folder_kind_for(
@@ -801,7 +892,15 @@ impl NautilusWindow {
                                         .gap(px(5.0))
                                         .when(is_selected, |c| c.bg(sel_bg))
                                         .when(!is_selected, |c| c.hover(|s| s.bg(hover_bg)))
-                                        .when(is_hidden, |c| c.opacity(0.62))
+                                        .when(is_copied_item, |c| {
+                                            c.border(px(1.5)).border_color(rgba((accent << 8) | 0x88))
+                                        })
+                                        .when(is_cut_item, |c| {
+                                            c.opacity(0.46)
+                                                .border(px(1.5))
+                                                .border_color(rgba((fg << 8) | 0x35))
+                                        })
+                                        .when(is_hidden && !is_cut_item, |c| c.opacity(0.62))
                                         .on_drag(
                                             DraggedEntries {
                                                 paths: drag_paths,
@@ -883,7 +982,94 @@ impl NautilusWindow {
                                                         .items_center()
                                                         .justify_center()
                                                         .child(render_symbolic_icon(emb, 11.0, fg))
-                                                })),
+                                                }))
+                                                .when(in_clipboard, |icon_wrap| {
+                                                    icon_wrap.child(
+                                                        div()
+                                                            .absolute()
+                                                            .left(px(-4.0))
+                                                            .bottom(px(-2.0))
+                                                            .px(px(5.0))
+                                                            .py(px(1.5))
+                                                            .rounded(px(5.0))
+                                                            .bg(rgb(if is_cut_item { 0x3b2c2a } else { accent }))
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(3.0))
+                                                            .child(render_symbolic_icon(
+                                                                if is_cut_item {
+                                                                    "edit-cut-symbolic"
+                                                                } else {
+                                                                    "edit-copy-symbolic"
+                                                                },
+                                                                9.5,
+                                                                if is_cut_item { fg } else { accent_fg },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(9.5))
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(rgb(if is_cut_item {
+                                                                        fg
+                                                                    } else {
+                                                                        accent_fg
+                                                                    }))
+                                                                    .child(if is_cut_item { "Cut" } else { "Copied" }),
+                                                            ),
+                                                    )
+                                                })
+                                                .when_some(git_sum, |icon_wrap, gs| {
+                                                    let dirty = gs.dirty_total();
+                                                    let unpushed = gs.is_unpushed();
+                                                    let show_badge = unpushed || gs.behind > 0 || dirty > 0;
+                                                    let badge_color = if unpushed || dirty > 0 {
+                                                        0xe5a50au32
+                                                    } else {
+                                                        accent
+                                                    };
+                                                    icon_wrap.when(show_badge, |iw| {
+                                                        iw.child(
+                                                            div()
+                                                                .absolute()
+                                                                .right(px(-4.0))
+                                                                .bottom(px(-2.0))
+                                                                .px(px(5.0))
+                                                                .py(px(1.5))
+                                                                .rounded(px(5.0))
+                                                                .bg(rgb(0x1f2529))
+                                                                .border(px(1.0))
+                                                                .border_color(rgba((badge_color << 8) | 0x99))
+                                                                .text_size(px(9.5))
+                                                                .font_weight(gpui::FontWeight::BOLD)
+                                                                .text_color(rgb(badge_color))
+                                                                .child(gs.status_badge()),
+                                                        )
+                                                    })
+                                                })
+                                                .when_some(file_git_ch, |icon_wrap, ch| {
+                                                    let badge_c = if ch.is_staged() {
+                                                        0x57e389u32
+                                                    } else if ch.is_untracked() {
+                                                        accent
+                                                    } else {
+                                                        0xe5a50au32
+                                                    };
+                                                    icon_wrap.child(
+                                                        div()
+                                                            .absolute()
+                                                            .right(px(-3.0))
+                                                            .bottom(px(-2.0))
+                                                            .px(px(4.5))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(rgb(0x1f2529))
+                                                            .text_size(px(9.5))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(rgb(badge_c))
+                                                            .child(ch.badge_char().to_string()),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -1072,6 +1258,8 @@ impl NautilusWindow {
                         let parent_dir = tab.snapshot.dir.as_ref();
                         let selected_drag_paths: Option<Arc<[PathBuf]>> =
                             (!tab.selected.is_empty()).then(|| this.selected_paths_arc());
+                        let clip_set: HashSet<&PathBuf> = this.clipboard.paths.iter().collect();
+                        let clip_is_cut = this.clipboard.is_cut;
                         let icon_idx = this.icon_index.read();
 
                         for display_idx in range {
@@ -1080,8 +1268,19 @@ impl NautilusWindow {
                             };
                             let is_selected = tab.selected.contains(&display_idx);
                             let entry_path = entry.resolve_path(parent_dir);
+                            let in_clipboard = clip_set.contains(&entry_path);
+                            let is_cut_item = in_clipboard && clip_is_cut;
+                            let is_copied_item = in_clipboard && !clip_is_cut;
                             let is_drop_dir = entry.is_dir() && !entry.is_locked();
                             let is_git = entry.is_git_repo();
+                            let git_sum = is_git
+                                .then(|| this.git_summaries.get(&entry_path))
+                                .flatten()
+                                .cloned();
+                            let file_git_ch = (!entry.is_dir())
+                                .then(|| this.active_git_changes.get(&entry_path))
+                                .flatten()
+                                .cloned();
 
                             let icon_el = if entry.is_dir() {
                                 let kind = IconIndex::folder_kind_for(
@@ -1138,7 +1337,11 @@ impl NautilusWindow {
                                     .items_center()
                                     .when(is_selected, |r| r.bg(sel_bg))
                                     .when(!is_selected, |r| r.hover(|s| s.bg(hover_bg)))
-                                    .when(entry.is_hidden(), |r| r.opacity(0.62))
+                                    .when(is_copied_item, |r| {
+                                        r.border(px(1.0)).border_color(rgba((accent << 8) | 0x80))
+                                    })
+                                    .when(is_cut_item, |r| r.opacity(0.46))
+                                    .when(entry.is_hidden() && !is_cut_item, |r| r.opacity(0.62))
                                     .on_drag(
                                         DraggedEntries {
                                             paths: drag_paths,
@@ -1219,16 +1422,65 @@ impl NautilusWindow {
                                                     .text_color(rgb(fg))
                                                     .child(SharedString::from(entry.name.as_str())),
                                             )
-                                            .when(is_git, |el| {
+                                            .when(in_clipboard, |el| {
                                                 el.child(
                                                     div()
                                                         .px(px(6.0))
                                                         .py(px(1.5))
                                                         .rounded(px(4.0))
-                                                        .bg(rgba((accent << 8) | 0x20))
+                                                        .bg(rgba((if is_cut_item { fg } else { accent } << 8) | 0x24))
                                                         .text_size(px(10.5))
-                                                        .text_color(rgb(accent))
-                                                        .child("git"),
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(if is_cut_item { fg } else { accent }))
+                                                        .child(if is_cut_item { "Cut" } else { "Copied" }),
+                                                )
+                                            })
+                                            .when_some(file_git_ch, |el, ch| {
+                                                let badge_c = if ch.is_staged() {
+                                                    0x57e389u32
+                                                } else if ch.is_untracked() {
+                                                    accent
+                                                } else {
+                                                    0xe5a50au32
+                                                };
+                                                el.child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(4.0))
+                                                        .bg(rgba((badge_c << 8) | 0x22))
+                                                        .text_size(px(10.5))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(rgb(badge_c))
+                                                        .child(ch.badge_char().to_string()),
+                                                )
+                                            })
+                                            .when(is_git, |el| {
+                                                let (lbl, pill_c) = if let Some(ref gs) = git_sum {
+                                                    let needs_attn = gs.is_unpushed()
+                                                        || gs.behind > 0
+                                                        || gs.dirty_total() > 0;
+                                                    let text = if !gs.has_upstream && gs.has_commits {
+                                                        format!("{} · Not pushed", gs.branch)
+                                                    } else if needs_attn {
+                                                        format!("{} · {}", gs.branch, gs.status_badge())
+                                                    } else {
+                                                        format!("{} ✓", gs.branch)
+                                                    };
+                                                    (text, if needs_attn { 0xe5a50au32 } else { accent })
+                                                } else {
+                                                    ("git".to_string(), accent)
+                                                };
+                                                el.child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(4.0))
+                                                        .bg(rgba((pill_c << 8) | 0x20))
+                                                        .text_size(px(10.5))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(pill_c))
+                                                        .child(lbl),
                                                 )
                                             })
                                             .children(emblem.map(|e| render_symbolic_icon(e, 12.0, muted))),

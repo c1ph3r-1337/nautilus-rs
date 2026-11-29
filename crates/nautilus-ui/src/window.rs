@@ -7,12 +7,18 @@ use gpui::{
     KeyDownEvent, MouseButton, Pixels, Point, SharedString, Window, div, prelude::*, px, rgb,
 };
 use nautilus_core::{
-    ArchiveFormat, ConflictAction, DirSnapshot, DirWatcher, FileEntry, JobKind, JobProgress,
-    SearchEvent, SortColumn, TrashDirs, UndoAction, UndoStack, WatchEvent, copy_or_move_items,
-    create_archive_with_password, create_folder, delete_from_trash, delete_permanently,
-    empty_trash, extract_archive, filter_snapshot, inspect_git_repo, is_folder_locked,
-    list_archive_entries, list_trash, lock_folder, rename_entry, restore_from_trash,
-    scan_directory, search_recursive, trash_paths, unlock_folder,
+    ArchiveFormat, ConflictAction, DirSnapshot, DirWatcher, FileEntry, GitFileChange,
+    GitFolderSummary, JobKind, JobProgress, SearchEvent, SortColumn, TrashDirs, UndoAction,
+    UndoStack, WatchEvent, copy_or_move_items, create_archive_with_password, create_folder,
+    delete_from_trash, delete_permanently, empty_trash, extract_archive, filter_snapshot,
+    git_backup_dir_for, git_checkout_branch, git_commit, git_create_archive_backup,
+    git_create_branch, git_create_bundle_backup, git_create_tag, git_delete_branch,
+    git_diff_file, git_discard_path, git_fetch, git_init, git_merge_branch, git_pull, git_push,
+    git_revert_commit, git_set_remote, git_show_commit, git_stage_all, git_stage_path,
+    git_stash_apply, git_stash_drop, git_stash_pop, git_stash_push, git_sync, git_unstage_all,
+    git_unstage_path, inspect_git_repo, inspect_git_status_full, inspect_git_summary,
+    is_folder_locked, list_archive_entries, list_trash, load_git_dashboard, lock_folder,
+    rename_entry, restore_from_trash, scan_directory, search_recursive, trash_paths, unlock_folder,
 };
 use nautilus_thumbs::{ThumbKey, ThumbnailManager};
 use nautilus_xdg::{
@@ -59,6 +65,9 @@ pub struct NautilusWindow {
     pub modal_password_input: Entity<TextInput>,
     pub modal_confirm_input: Entity<TextInput>,
     pub chooser_name_input: Entity<TextInput>,
+    pub git_commit_input: Entity<TextInput>,
+    pub git_branch_input: Entity<TextInput>,
+    pub git_stash_input: Entity<TextInput>,
     pub show_password: bool,
     pub show_confirm_password: bool,
 
@@ -73,6 +82,9 @@ pub struct NautilusWindow {
     pub compress_format: ArchiveFormat,
     pub hovered_sidebar: Option<String>,
     pub session_vaults: HashMap<PathBuf, VaultSession>,
+    pub git_summaries: HashMap<PathBuf, GitFolderSummary>,
+    pub active_git_summary: Option<GitFolderSummary>,
+    pub active_git_changes: HashMap<PathBuf, GitFileChange>,
 
     watcher: Option<DirWatcher>,
     watch_rx: async_channel::Receiver<WatchEvent>,
@@ -117,6 +129,9 @@ impl NautilusWindow {
             ti
         });
         let chooser_name_input = cx.new(|cx| TextInput::new(cx, "File name"));
+        let git_commit_input = cx.new(|cx| TextInput::new(cx, "Commit message..."));
+        let git_branch_input = cx.new(|cx| TextInput::new(cx, "New branch, tag, or remote URL..."));
+        let git_stash_input = cx.new(|cx| TextInput::new(cx, "Stash message (optional)..."));
 
         let (chooser_cfg, chooser_init_name) = match chooser {
             Some((cfg, name)) => (Some(cfg), name),
@@ -177,6 +192,9 @@ impl NautilusWindow {
             modal_password_input,
             modal_confirm_input,
             chooser_name_input,
+            git_commit_input,
+            git_branch_input,
+            git_stash_input,
             show_password: false,
             show_confirm_password: false,
             chooser: chooser_cfg,
@@ -190,6 +208,9 @@ impl NautilusWindow {
             compress_format: ArchiveFormat::Zip,
             hovered_sidebar: None,
             session_vaults: HashMap::new(),
+            git_summaries: HashMap::new(),
+            active_git_summary: None,
+            active_git_changes: HashMap::new(),
             watcher,
             watch_rx,
             dbus_rx,
@@ -580,6 +601,7 @@ impl NautilusWindow {
                         tab.snapshot = snap;
                         tab.error = None;
                         tab.recompute_sort(win.prefs.sort, win.prefs.show_hidden);
+                        win.refresh_git_statuses_for_active_tab(cx);
                     }
                     Err(msg) => {
                         if !msg.contains("cancelled") {
@@ -1174,6 +1196,14 @@ impl NautilusWindow {
         );
     }
 
+    pub fn clear_clipboard(&mut self, cx: &mut Context<Self>) {
+        if !self.clipboard.paths.is_empty() {
+            self.clipboard.paths.clear();
+            self.clipboard.is_cut = false;
+            cx.notify();
+        }
+    }
+
     pub fn paste_into_current(&mut self, cx: &mut Context<Self>) {
         let Some(dest_dir) = self.tab().location.as_path().cloned() else {
             return;
@@ -1216,6 +1246,8 @@ impl NautilusWindow {
         let (prog_tx, prog_rx) = async_channel::unbounded::<(usize, usize, u64, u64, String)>();
         let (conflict_tx, conflict_rx) =
             async_channel::unbounded::<(nautilus_core::ConflictPrompt, async_channel::Sender<ConflictAction>)>();
+        let (done_tx, done_rx) =
+            async_channel::bounded::<anyhow::Result<Vec<(PathBuf, PathBuf)>>>(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = cancel.clone();
 
@@ -1243,7 +1275,8 @@ impl NautilusWindow {
                         resp_rx.recv_blocking().unwrap_or(ConflictAction::Cancel)
                     },
                 );
-                (res, is_move)
+                drop(prog_tx);
+                let _ = done_tx.send_blocking(res);
             })
             .detach();
 
@@ -1260,9 +1293,27 @@ impl NautilusWindow {
                     }
                 });
             }
+            let final_res = done_rx.recv().await.ok();
             let _ = this.update(cx, |win, cx| {
                 win.jobs.retain(|j| j.job_id != job_id);
                 win.load_active_tab(cx);
+                match final_res {
+                    Some(Ok(pairs)) if !pairs.is_empty() => {
+                        let count = pairs.len();
+                        if is_move {
+                            win.undo_stack.push(UndoAction::Move { pairs });
+                            win.show_toast(format!("Moved {count} item(s)"), true, cx);
+                        } else {
+                            let created = pairs.into_iter().map(|(_, dst)| dst).collect();
+                            win.undo_stack.push(UndoAction::Copy { created });
+                            win.show_toast(format!("Copied {count} item(s)"), true, cx);
+                        }
+                    }
+                    Some(Err(e)) if !e.to_string().contains("cancelled") => {
+                        win.show_error_alert("Operation Failed", format!("{e}"), cx);
+                    }
+                    Some(Ok(_)) | Some(Err(_)) | None => {}
+                }
             });
         })
         .detach();
@@ -1627,6 +1678,7 @@ impl NautilusWindow {
                         Ok(created) => {
                             self.undo_stack.push(UndoAction::Mkdir { created });
                             self.load_active_tab(cx);
+                            self.show_toast(format!("Created folder \"{}\"", val.trim()), true, cx);
                         }
                         Err(e) => self.show_error_alert("Oops! Something went wrong.", format!("{e}"), cx),
                     }
@@ -1639,6 +1691,7 @@ impl NautilusWindow {
                         to: new_path,
                     });
                     self.load_active_tab(cx);
+                    self.show_toast(format!("Renamed to \"{}\"", val.trim()), true, cx);
                 }
                 Err(e) => self.show_error_alert("Rename Failed", format!("{e}"), cx),
             },
@@ -2004,8 +2057,20 @@ impl NautilusWindow {
                 self.load_active_tab(cx);
                 self.show_toast(msg, false, cx);
             }
-            Ok(None) => {}
+            Ok(None) => self.show_toast("Nothing to undo", false, cx),
             Err(e) => self.show_error_alert("Undo Failed", format!("{e}"), cx),
+        }
+    }
+
+    pub fn handle_redo(&mut self, cx: &mut Context<Self>) {
+        let trash = self.trash_dirs.clone();
+        match self.undo_stack.redo(&trash) {
+            Ok(Some(msg)) => {
+                self.load_active_tab(cx);
+                self.show_toast(msg, false, cx);
+            }
+            Ok(None) => self.show_toast("Nothing to redo", false, cx),
+            Err(e) => self.show_error_alert("Redo Failed", format!("{e}"), cx),
         }
     }
 
@@ -2127,6 +2192,453 @@ impl NautilusWindow {
         }
         self.active_popover = None;
         cx.notify();
+    }
+
+    pub fn refresh_git_statuses_for_active_tab(&mut self, cx: &mut Context<Self>) {
+        let tab = self.tab();
+        let tab_id = tab.id;
+        let cur_dir = tab.location.as_path().cloned();
+        let is_inside_git = tab.git_info.is_some();
+        let parent = tab.snapshot.dir.as_ref();
+        let sub_repos: Vec<PathBuf> = tab
+            .snapshot
+            .entries
+            .iter()
+            .filter(|e| e.is_dir() && e.is_git_repo())
+            .take(32)
+            .map(|e| e.resolve_path(parent))
+            .collect();
+
+        if cur_dir.is_none() || (!is_inside_git && sub_repos.is_empty()) {
+            self.active_git_summary = None;
+            self.active_git_changes.clear();
+            cx.notify();
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let (active_sum, active_changes, sub_sums) = cx
+                .background_executor()
+                .spawn(async move {
+                    let active = if is_inside_git
+                        && let Some(ref d) = cur_dir
+                    {
+                        inspect_git_status_full(d)
+                    } else {
+                        None
+                    };
+                    let mut sub_map = Vec::with_capacity(sub_repos.len());
+                    for r in sub_repos {
+                        if let Some(s) = inspect_git_summary(&r) {
+                            sub_map.push((r, s));
+                        }
+                    }
+                    match active {
+                        Some((s, ch)) => (Some(s), ch, sub_map),
+                        None => (None, Vec::new(), sub_map),
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |win, cx| {
+                if win.tab().id != tab_id {
+                    return;
+                }
+                win.active_git_summary = active_sum.clone();
+                win.active_git_changes.clear();
+                if let Some(ref sum) = active_sum {
+                    win.git_summaries.insert(sum.repo_root.clone(), sum.clone());
+                    for ch in active_changes {
+                        win.active_git_changes
+                            .insert(sum.repo_root.join(&ch.path), ch);
+                    }
+                }
+                for (p, s) in sub_sums {
+                    win.git_summaries.insert(p, s);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_git_manager(
+        &mut self,
+        repo_dir: PathBuf,
+        tab: GitModalTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_popover = None;
+        let theme = &self.theme;
+        self.git_commit_input.update(cx, |inp, cx| {
+            inp.masked = false;
+            inp.set_colors(theme.window_fg, theme.muted_fg, theme.accent);
+            inp.set_text("", false, cx);
+        });
+        self.git_branch_input.update(cx, |inp, cx| {
+            inp.masked = false;
+            inp.set_colors(theme.window_fg, theme.muted_fg, theme.accent);
+            inp.set_text("", false, cx);
+        });
+        self.git_stash_input.update(cx, |inp, cx| {
+            inp.masked = false;
+            inp.set_colors(theme.window_fg, theme.muted_fg, theme.accent);
+            inp.set_text("", false, cx);
+        });
+
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let dash_opt = cx
+                .background_executor()
+                .spawn(async move {
+                    let dash = load_git_dashboard(&repo_dir);
+                    (repo_dir, dash)
+                })
+                .await;
+
+            let _ = this.update(cx, |win, cx| {
+                let (repo_dir, Some(dash)) = dash_opt else {
+                    win.show_error_alert("Git Error", "Selected folder is not a Git repository.", cx);
+                    return;
+                };
+                win.git_summaries
+                    .insert(dash.repo_root.clone(), dash.summary.clone());
+                win.active_modal = Some(ActiveModal::GitManager(Box::new(GitManagerState {
+                    repo_dir,
+                    active_tab: tab,
+                    dashboard: dash,
+                    busy: false,
+                    last_output: None,
+                    selected_diff_title: None,
+                    selected_diff: None,
+                })));
+                let h = win.git_commit_input.read(cx).focus_handle.clone();
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    if tab == GitModalTab::Changes {
+                        h.focus(window, cx);
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_git_op<F>(
+        &mut self,
+        repo_dir: PathBuf,
+        status_label: impl Into<String>,
+        op: F,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(&Path) -> anyhow::Result<String> + Send + 'static,
+    {
+        let label = status_label.into();
+        self.active_popover = None;
+        if let Some(ActiveModal::GitManager(ref mut gm)) = self.active_modal {
+            gm.busy = true;
+            gm.last_output = Some(format!("{label}..."));
+        } else {
+            self.show_toast(format!("{label}..."), false, cx);
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (res, fresh_dash) = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = op(&repo_dir);
+                    let dash = load_git_dashboard(&repo_dir);
+                    (res, dash)
+                })
+                .await;
+
+            let _ = this.update(cx, |win, cx| {
+                win.load_active_tab(cx);
+                if let Some(ref d) = fresh_dash {
+                    win.git_summaries
+                        .insert(d.repo_root.clone(), d.summary.clone());
+                }
+                if let Some(ActiveModal::GitManager(ref mut gm)) = win.active_modal {
+                    gm.busy = false;
+                    if let Some(d) = fresh_dash {
+                        gm.dashboard = d;
+                    }
+                    match res {
+                        Ok(out) => {
+                            gm.last_output = Some(if out.trim().is_empty() {
+                                format!("{label}: OK")
+                            } else {
+                                out
+                            });
+                            win.show_toast(format!("{label} succeeded"), false, cx);
+                        }
+                        Err(e) => {
+                            gm.last_output = Some(format!("Error: {e}"));
+                            win.show_toast(format!("{label} failed"), false, cx);
+                        }
+                    }
+                } else {
+                    match res {
+                        Ok(out) => {
+                            let summary_line = out.lines().next().unwrap_or("Done");
+                            win.show_toast(format!("{label}: {summary_line}"), false, cx);
+                        }
+                        Err(e) => {
+                            win.show_error_alert(format!("{label} Failed"), format!("{e}"), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_load_file_diff(
+        &mut self,
+        repo_dir: PathBuf,
+        rel_path: String,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let title = format!(
+                "{} ({})",
+                rel_path,
+                if staged { "staged" } else { "working tree" }
+            );
+            let res = cx
+                .background_executor()
+                .spawn(async move { git_diff_file(&repo_dir, &rel_path, staged) })
+                .await;
+            let _ = this.update(cx, |win, cx| {
+                if let Some(ActiveModal::GitManager(ref mut gm)) = win.active_modal {
+                    gm.selected_diff_title = Some(title);
+                    gm.selected_diff = Some(match res {
+                        Ok(d) if !d.trim().is_empty() => d,
+                        Ok(_) => "(No diff lines — untracked or binary file)".to_string(),
+                        Err(e) => format!("Failed to read diff: {e}"),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_load_commit_show(
+        &mut self,
+        repo_dir: PathBuf,
+        sha: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let short = sha[..sha.len().min(7)].to_string();
+            let res = cx
+                .background_executor()
+                .spawn(async move { git_show_commit(&repo_dir, &sha) })
+                .await;
+            let _ = this.update(cx, |win, cx| {
+                if let Some(ActiveModal::GitManager(ref mut gm)) = win.active_modal {
+                    gm.selected_diff_title = Some(format!("Commit {short}"));
+                    gm.selected_diff = Some(res.unwrap_or_else(|e| format!("Error: {e}")));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_action_init(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.run_git_op(dir, "Initialize Git", git_init, cx);
+    }
+
+    pub fn git_action_fetch(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.run_git_op(dir, "Git Fetch", git_fetch, cx);
+    }
+
+    pub fn git_action_pull(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.run_git_op(dir, "Git Pull", git_pull, cx);
+    }
+
+    pub fn git_action_push(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.run_git_op(dir, "Git Push", git_push, cx);
+    }
+
+    pub fn git_action_sync(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.run_git_op(dir, "Git Sync", git_sync, cx);
+    }
+
+    pub fn git_action_bundle_backup(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.run_git_op(
+            dir,
+            "Git Bundle Backup",
+            |d| {
+                let p = git_create_bundle_backup(d)?;
+                Ok(format!("Saved bundle: {}", p.display()))
+            },
+            cx,
+        );
+    }
+
+    pub fn git_action_archive_backup(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.run_git_op(
+            dir,
+            "Git Archive Snapshot",
+            |d| {
+                let p = git_create_archive_backup(d)?;
+                Ok(format!("Saved archive: {}", p.display()))
+            },
+            cx,
+        );
+    }
+
+    pub fn git_open_backup_folder(&mut self, repo_root: &Path, cx: &mut Context<Self>) {
+        let dir = git_backup_dir_for(repo_root);
+        let _ = std::fs::create_dir_all(&dir);
+        self.active_modal = None;
+        self.navigate_to(Location::Path(dir), cx);
+    }
+
+    pub fn git_action_commit(&mut self, dir: PathBuf, and_push: bool, cx: &mut Context<Self>) {
+        let msg = self.git_commit_input.read(cx).content.to_string();
+        if msg.trim().is_empty() {
+            if let Some(ActiveModal::GitManager(ref mut gm)) = self.active_modal {
+                gm.last_output = Some("Enter a commit message first.".to_string());
+                cx.notify();
+            }
+            return;
+        }
+        self.git_commit_input.update(cx, |inp, cx| inp.set_text("", false, cx));
+        let label = if and_push { "Commit & Push" } else { "Git Commit" };
+        self.run_git_op(
+            dir,
+            label,
+            move |d| {
+                let out = git_commit(d, &msg)?;
+                if and_push {
+                    let push_out = git_push(d)?;
+                    Ok(format!("{out}\n{push_out}"))
+                } else {
+                    Ok(out)
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn git_action_stage_all(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.run_git_op(dir, "Stage All", git_stage_all, cx);
+    }
+
+    pub fn git_action_unstage_all(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.run_git_op(dir, "Unstage All", git_unstage_all, cx);
+    }
+
+    pub fn git_action_stage(&mut self, dir: PathBuf, path: String, cx: &mut Context<Self>) {
+        self.run_git_op(dir, "Stage File", move |d| git_stage_path(d, &path), cx);
+    }
+
+    pub fn git_action_unstage(&mut self, dir: PathBuf, path: String, cx: &mut Context<Self>) {
+        self.run_git_op(dir, "Unstage File", move |d| git_unstage_path(d, &path), cx);
+    }
+
+    pub fn git_action_discard(
+        &mut self,
+        dir: PathBuf,
+        path: String,
+        untracked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_git_op(
+            dir,
+            "Discard Changes",
+            move |d| git_discard_path(d, &path, untracked),
+            cx,
+        );
+    }
+
+    pub fn git_action_checkout(&mut self, dir: PathBuf, branch: String, cx: &mut Context<Self>) {
+        self.run_git_op(
+            dir,
+            format!("Checkout {branch}"),
+            move |d| git_checkout_branch(d, &branch),
+            cx,
+        );
+    }
+
+    pub fn git_action_create_branch(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let name = self.git_branch_input.read(cx).content.to_string();
+        if name.trim().is_empty() {
+            return;
+        }
+        self.git_branch_input.update(cx, |inp, cx| inp.set_text("", false, cx));
+        self.run_git_op(
+            dir,
+            format!("Create Branch {name}"),
+            move |d| git_create_branch(d, &name),
+            cx,
+        );
+    }
+
+    pub fn git_action_merge_branch(&mut self, dir: PathBuf, branch: String, cx: &mut Context<Self>) {
+        self.run_git_op(
+            dir,
+            format!("Merge {branch}"),
+            move |d| git_merge_branch(d, &branch),
+            cx,
+        );
+    }
+
+    pub fn git_action_delete_branch(&mut self, dir: PathBuf, branch: String, cx: &mut Context<Self>) {
+        self.run_git_op(
+            dir,
+            format!("Delete Branch {branch}"),
+            move |d| git_delete_branch(d, &branch),
+            cx,
+        );
+    }
+
+    pub fn git_action_create_tag(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let tag = self.git_branch_input.read(cx).content.to_string();
+        if tag.trim().is_empty() {
+            return;
+        }
+        self.git_branch_input.update(cx, |inp, cx| inp.set_text("", false, cx));
+        self.run_git_op(dir, format!("Create Tag {tag}"), move |d| git_create_tag(d, &tag), cx);
+    }
+
+    pub fn git_action_set_remote(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let url = self.git_branch_input.read(cx).content.to_string();
+        if url.trim().is_empty() {
+            return;
+        }
+        self.git_branch_input.update(cx, |inp, cx| inp.set_text("", false, cx));
+        self.run_git_op(dir, "Set Origin URL", move |d| git_set_remote(d, &url), cx);
+    }
+
+    pub fn git_action_revert_commit(&mut self, dir: PathBuf, sha: String, cx: &mut Context<Self>) {
+        self.run_git_op(dir, "Revert Commit", move |d| git_revert_commit(d, &sha), cx);
+    }
+
+    pub fn git_action_stash_push(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let msg = self.git_stash_input.read(cx).content.to_string();
+        self.git_stash_input.update(cx, |inp, cx| inp.set_text("", false, cx));
+        self.run_git_op(dir, "Stash Changes", move |d| git_stash_push(d, &msg), cx);
+    }
+
+    pub fn git_action_stash_apply(&mut self, dir: PathBuf, r: String, cx: &mut Context<Self>) {
+        self.run_git_op(dir, format!("Apply {r}"), move |d| git_stash_apply(d, &r), cx);
+    }
+
+    pub fn git_action_stash_pop(&mut self, dir: PathBuf, r: String, cx: &mut Context<Self>) {
+        self.run_git_op(dir, format!("Pop {r}"), move |d| git_stash_pop(d, &r), cx);
+    }
+
+    pub fn git_action_stash_drop(&mut self, dir: PathBuf, r: String, cx: &mut Context<Self>) {
+        self.run_git_op(dir, format!("Drop {r}"), move |d| git_stash_drop(d, &r), cx);
     }
 
     pub fn move_keyboard_selection(
@@ -2308,6 +2820,7 @@ impl Render for NautilusWindow {
             .on_action(cx.listener(|this, _: &CutItems, _, cx| this.copy_selected(true, cx)))
             .on_action(cx.listener(|this, _: &PasteItems, _, cx| this.paste_into_current(cx)))
             .on_action(cx.listener(|this, _: &UndoActionCmd, _, cx| this.handle_undo(cx)))
+            .on_action(cx.listener(|this, _: &RedoActionCmd, _, cx| this.handle_redo(cx)))
             .on_action(cx.listener(|this, _: &RefreshDir, _, cx| this.load_active_tab(cx)))
             .on_action(cx.listener(|this, _: &ShowProperties, _, cx| this.open_properties_selected(cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {

@@ -27,7 +27,7 @@
 | `Ctrl+Shift+N` | Create New Folder |
 | `F2` | Rename Selected Item |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste |
-| `Ctrl+Z` | Undo Last File Operation |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo Last File Operation |
 | `Ctrl+A` | Select All |
 | `Delete` / `Shift+Delete` | Move to Trash / Delete Permanently |
 | `Alt+Enter` | Open Properties |

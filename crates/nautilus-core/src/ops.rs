@@ -52,8 +52,12 @@ pub struct JobProgress {
 pub enum UndoAction {
     Rename { from: PathBuf, to: PathBuf },
     Mkdir { created: PathBuf },
+    MkdirRestore { path: PathBuf },
     Move { pairs: Vec<(PathBuf, PathBuf)> },
+    Copy { created: Vec<PathBuf> },
+    CopyTrashed { trashed_ids: Vec<CompactString> },
     Trash { trashed_ids: Vec<CompactString> },
+    Restore { paths: Vec<PathBuf> },
 }
 
 #[derive(Default, Debug)]
@@ -75,20 +79,62 @@ impl UndoStack {
         !self.undo.is_empty()
     }
 
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     pub fn undo(&mut self, trash: &TrashDirs) -> Result<Option<String>> {
         let Some(action) = self.undo.pop() else {
             return Ok(None);
         };
-        let msg = match action {
+        let (inverse, msg) = Self::apply_action(action, trash, false)?;
+        self.redo.push(inverse);
+        Ok(Some(msg))
+    }
+
+    pub fn redo(&mut self, trash: &TrashDirs) -> Result<Option<String>> {
+        let Some(action) = self.redo.pop() else {
+            return Ok(None);
+        };
+        let (inverse, msg) = Self::apply_action(action, trash, true)?;
+        self.undo.push(inverse);
+        Ok(Some(msg))
+    }
+
+    fn apply_action(
+        action: UndoAction,
+        trash: &TrashDirs,
+        is_redo: bool,
+    ) -> Result<(UndoAction, String)> {
+        let prefix = if is_redo { "Redid" } else { "Undid" };
+        match action {
             UndoAction::Rename { from, to } => {
                 fs::rename(&to, &from)?;
-                self.redo.push(UndoAction::Rename { from: to, to: from });
-                "Undid rename".to_string()
+                Ok((
+                    UndoAction::Rename { from: to, to: from },
+                    format!("{prefix} rename"),
+                ))
             }
             UndoAction::Mkdir { created } => {
-                fs::remove_dir(&created)?;
-                self.redo.push(UndoAction::Mkdir { created });
-                "Undid folder creation".to_string()
+                if fs::remove_dir(&created).is_ok() {
+                    Ok((
+                        UndoAction::MkdirRestore { path: created },
+                        format!("{prefix} folder creation"),
+                    ))
+                } else {
+                    let ids = trash_paths(std::slice::from_ref(&created), trash)?;
+                    Ok((
+                        UndoAction::Trash { trashed_ids: ids },
+                        format!("{prefix} folder creation (moved to Trash)"),
+                    ))
+                }
+            }
+            UndoAction::MkdirRestore { path } => {
+                fs::create_dir_all(&path)?;
+                Ok((
+                    UndoAction::Mkdir { created: path },
+                    format!("{prefix} folder creation"),
+                ))
             }
             UndoAction::Move { pairs } => {
                 let mut reverse = Vec::with_capacity(pairs.len());
@@ -96,24 +142,50 @@ impl UndoStack {
                     move_path_cross_fs(&dst, &src)?;
                     reverse.push((dst, src));
                 }
-                self.redo.push(UndoAction::Move { pairs: reverse });
-                "Undid move".to_string()
+                Ok((UndoAction::Move { pairs: reverse }, format!("{prefix} move")))
+            }
+            UndoAction::Copy { created } => {
+                let ids = trash_paths(&created, trash)?;
+                Ok((
+                    UndoAction::CopyTrashed { trashed_ids: ids },
+                    format!("{prefix} copy"),
+                ))
+            }
+            UndoAction::CopyTrashed { trashed_ids } => {
+                let mut restored = Vec::with_capacity(trashed_ids.len());
+                for id in trashed_ids {
+                    restored.push(restore_from_trash(id.as_str(), trash)?);
+                }
+                Ok((UndoAction::Copy { created: restored }, format!("{prefix} copy")))
             }
             UndoAction::Trash { trashed_ids } => {
                 let mut restored_paths = Vec::with_capacity(trashed_ids.len());
                 for id in trashed_ids {
                     restored_paths.push(restore_from_trash(id.as_str(), trash)?);
                 }
-                self.redo.push(UndoAction::Move {
-                    pairs: restored_paths
-                        .into_iter()
-                        .map(|p| (p.clone(), p))
-                        .collect(),
-                });
-                "Restored from Trash".to_string()
+                Ok((
+                    UndoAction::Restore {
+                        paths: restored_paths,
+                    },
+                    if is_redo {
+                        "Redid Trash restore".to_string()
+                    } else {
+                        "Restored from Trash".to_string()
+                    },
+                ))
             }
-        };
-        Ok(Some(msg))
+            UndoAction::Restore { paths } => {
+                let ids = trash_paths(&paths, trash)?;
+                Ok((
+                    UndoAction::Trash { trashed_ids: ids },
+                    if is_redo {
+                        "Moved back to Trash".to_string()
+                    } else {
+                        "Undid Trash restore".to_string()
+                    },
+                ))
+            }
+        }
     }
 }
 
@@ -307,8 +379,8 @@ where
 
         if is_move {
             delete_permanently(src)?;
-            moved_pairs.push((src.clone(), dst));
         }
+        moved_pairs.push((src.clone(), dst));
     }
 
     Ok(moved_pairs)
@@ -420,5 +492,57 @@ mod tests {
         assert!(dst_dir.join("report (copy).md").exists());
         let renamed = rename_entry(&dst_dir.join("report (copy).md"), "final.md").unwrap();
         assert!(renamed.ends_with("final.md"));
+    }
+
+    #[test]
+    fn undo_and_redo_copy_move_trash_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        let trash = TrashDirs::from_root(tmp.path().join("Trash"));
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let file_a = src_dir.join("a.txt");
+        fs::write(&file_a, "alpha").unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let copied = copy_or_move_items(
+            std::slice::from_ref(&file_a),
+            &dst_dir,
+            false,
+            &cancel,
+            |_, _, _, _, _| {},
+            |_| ConflictAction::Overwrite,
+        )
+        .unwrap();
+        assert_eq!(copied.len(), 1);
+        let dst_a = copied[0].1.clone();
+        assert!(dst_a.exists());
+
+        let mut stack = UndoStack::default();
+        stack.push(UndoAction::Copy {
+            created: vec![dst_a.clone()],
+        });
+        assert!(stack.undo(&trash).unwrap().is_some());
+        assert!(!dst_a.exists());
+        assert!(stack.redo(&trash).unwrap().is_some());
+        assert!(dst_a.exists());
+
+        let moved = copy_or_move_items(
+            std::slice::from_ref(&file_a),
+            &dst_dir,
+            true,
+            &cancel,
+            |_, _, _, _, _| {},
+            |_| ConflictAction::RenameAuto,
+        )
+        .unwrap();
+        assert!(!file_a.exists());
+        stack.push(UndoAction::Move { pairs: moved });
+        assert!(stack.undo(&trash).unwrap().is_some());
+        assert!(file_a.exists());
+        assert!(stack.redo(&trash).unwrap().is_some());
+        assert!(!file_a.exists());
     }
 }

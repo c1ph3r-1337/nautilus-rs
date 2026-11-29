@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod assets;
+pub mod git_modal;
 pub mod headerbar;
 pub mod overlays;
 pub mod sidebar;

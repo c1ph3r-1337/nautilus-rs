@@ -1,6 +1,46 @@
 # nautilus-rs
 
-A fast, pure-Rust GNOME Files (Nautilus 51.1) remake built on Zed's **GPUI** GPU-accelerated rendering stack (Wayland / X11) with a Libadwaita-inspired borderless aesthetic, encrypted password-locked folders, pure-Rust Git inspection, drag & drop, Quick Preview, and XDG FileChooser portal integration.
+A fast, pure-Rust GNOME Files (Nautilus 51.1) remake built on Zed's **GPUI** GPU-accelerated rendering stack (Wayland / X11) with a Libadwaita-inspired borderless aesthetic, encrypted password-locked folders, full built-in **Git Center** (ahead/unpushed badges, Sync/Push/Pull, History, Branches, Stash & `.bundle`/`.tar.gz` Backups), symmetric `Ctrl+Z`/`Ctrl+Shift+Z` Undo/Redo, Cut/Copy visual cues, Quick Preview, and XDG FileChooser portal integration.
+
+---
+
+## Why `nautilus-rs`? (Beyond a Standard File Manager)
+
+Most Linux file managers stop at copying files and rendering thumbnails. `nautilus-rs` keeps that lightweight workflow (~55–58 MiB PSS on Wayland) while integrating workflows developers normally have to leave the file manager for:
+
+| Capability | Typical File Managers | `nautilus-rs` |
+| :--- | :--- | :--- |
+| **Rendering Stack** | CPU / GTK widget trees | **GPUI** GPU-accelerated virtualized Grid & List views (Wayland / X11) |
+| **Password-Locked Vaults** | Usually missing or external scripts | Built-in **Argon2id + XChaCha20-Poly1305** chunked `.nautilus-vault.nlk` encryption + `chmod 000` (terminal-enforced) + **Session Auto-Relock** |
+| **Git Status & Operations** | External plugins or Git-ignorant | Native **`Not pushed` / `↑N` ahead / `↓M` behind / `•K` dirty** badges on folders & headerbar, per-file `M`/`+`/`?` badges, **4-tab Git Center** (`Changes & Commit`, `History` + `Inspect` + `Revert`, `Branches & Remotes`, `Stash & Backups`) |
+| **Repo Backups** | Manual CLI tarball / bundle | 1-click **`.bundle`** (full Git history) & **`.tar.gz`** snapshots saved into `~/Backups/nautilus-git/<repo>/` |
+| **Undo / Redo** | Often incomplete or absent | Symmetric **`Ctrl+Z` / `Ctrl+Shift+Z`** stack across Copy, Cut/Move, Drag & Drop Move, New Folder, Rename, and Trash |
+| **Cut / Copy Visuals** | Subtle or no item cue | Dimmed `opacity` + **`Cut`** badge, highlighted **`Copied`** badge, and floating bottom-left clipboard action bar (`Move Here` / `Paste Here` / `Clear`) |
+| **Type-to-Search** | Hijacks headerbar focus | Non-intrusive **bottom-right Type-to-Search HUD** with live result count and **`Current` / `Everywhere`** scope switch |
+| **Portal Integration** | Separate desktop chooser | Built-in `--chooser` / `--save` / `--select-folder` & `--portal-daemon` (`org.freedesktop.impl.portal.FileChooser`) |
+
+### Standout Features in Detail
+
+1. **Terminal-Enforced Password-Locked Folders & Auto Re-Lock**
+   - Right-click any folder (or run `nautilus-rs lock <dir>`) to pack and encrypt its contents with **Argon2id** key derivation + **XChaCha20-Poly1305** into `.nautilus-vault.nlk`, stripping plaintext and locking permissions (`0o000`) so even `cd` / `ls` / `cat` in a terminal fail with `Permission denied`.
+   - With **Auto re-lock** enabled (on by default when unlocking), closing the window or navigating all tabs out of the unlocked vault automatically re-locks the folder using a zeroized in-memory secret (`Zeroizing<String>`), while an in-view banner offers 1-click **Lock Now** and **Remove Lock**.
+
+2. **Full Git Center, Unpushed Commit Warnings & Snapshots**
+   - **Folder & Headerbar Badges**: Immediately see in Grid/List view and the `⎇ <branch>` headerbar pill when a repository has unpushed local commits (**`Not pushed`**, **`↑N`**), incoming upstream commits (**`↓N`**), or uncommitted edits (**`•N`**), plus per-file **`M`** / **`+`** / **`?`** status badges inside a repo.
+   - **Direct Context-Menu & Popover Actions**: `Git Center...`, `Git Sync (Pull & Push)`, `Git Push`, `Git Pull`, `Git Fetch`, `Git Backup (.bundle)`, and `Initialize Git Repository` on plain folders.
+   - **Interactive 4-Tab Git Center Modal**:
+     - **Changes & Commit**: Stage / Unstage / Stage All / Unstage All / Discard per-file changes, inspect inline diffs, and **Commit** or **Commit & Push**.
+     - **History**: Browse recent commits with **`Unpushed`** markers, inspect commit diffs, and **Revert** commits safely.
+     - **Branches & Remotes**: Switch, create, merge, or delete local branches, create lightweight tags, and inspect/set the `origin` remote URL.
+     - **Stash & Backups**: Push (named), Apply, Pop, or Drop stashes, and create standalone Git **`.bundle`** or **`.tar.gz`** backups with 1-click access to the backups folder.
+
+3. **Full Undo / Redo & Clear Cut/Copy Feedback**
+   - Undo (`Ctrl+Z`) and Redo (`Ctrl+Shift+Z`) reverse Copy, Cut/Move, Drag-and-Drop Move, New Folder, Rename, and Move-to-Trash operations cleanly across tabs.
+   - Cut items visually dim with a **`Cut`** pill, Copied items display a **`Copied`** pill, and a bottom-left clipboard pill lets you trigger **`Move Here`**, **`Paste Here`**, or **`Clear`** directly from any destination folder.
+
+4. **Floating Bottom-Right Type-to-Search & Quick Preview**
+   - Start typing in any directory to filter in place via a compact bottom-right HUD pill (`Current` folder or multi-threaded recursive `Everywhere`) without jarring layout shifts.
+   - Press `Space` on text, code, images, SVG, or folders for instant modal **Quick Preview** (`Enter` opens, `Esc` dismisses).
 
 ---
 
@@ -40,10 +80,10 @@ nautilus-rs/
 │   ├── install.sh              # Build & install user .desktop, D-Bus services & default MIME
 │   └── install-portal.sh       # Optional sudo installer for /usr/share/xdg-desktop-portal/portals
 └── crates/
-    ├── nautilus-core/          # Entries, sorting, dir scanner/watcher, search, archives, Git, folder locker
+    ├── nautilus-core/          # Entries, sorting, dir scanner/watcher, ops/undo, search, archives, Git engine, vault locker
     ├── nautilus-xdg/           # GTK4/XDG theme parser, Adwaita/Tela icon lookup, desktop apps, Trash, D-Bus & Portal
     ├── nautilus-thumbs/        # Bounded 32 MiB LRU async image thumbnailer
-    ├── nautilus-ui/            # GPUI views, sidebar, headerbar, modals, preview, context menus & drag/drop
+    ├── nautilus-ui/            # GPUI views, sidebar, headerbar, Git Center & modals, preview, context menus & drag/drop
     └── nautilus-app/           # Binary entry point, hardware Vulkan ICD selector, CLI & portal daemon
 ```
 

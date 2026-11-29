@@ -1,7 +1,8 @@
 use compact_str::CompactString;
 use gpui::{Context, Pixels, Point, SharedString, UniformListScrollHandle, Window, div, prelude::*, px, rgb};
 use nautilus_core::{
-    ConflictAction, ConflictPrompt, DirSnapshot, GitRepoInfo, SearchMatch, SortColumn, SortSpec,
+    ConflictAction, ConflictPrompt, DirSnapshot, GitDashboardData, GitRepoInfo, SearchMatch,
+    SortColumn, SortSpec,
 };
 use nautilus_xdg::{PortalChooserKind, PortalFilter};
 use std::collections::HashSet;
@@ -236,6 +237,25 @@ pub enum PreviewContent {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitModalTab {
+    Changes,
+    History,
+    Branches,
+    Backups,
+}
+
+#[derive(Clone, Debug)]
+pub struct GitManagerState {
+    pub repo_dir: PathBuf,
+    pub active_tab: GitModalTab,
+    pub dashboard: GitDashboardData,
+    pub busy: bool,
+    pub last_output: Option<String>,
+    pub selected_diff_title: Option<String>,
+    pub selected_diff: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub enum ActiveModal {
     NewFolder,
@@ -293,6 +313,7 @@ pub enum ActiveModal {
         prompt: ConflictPrompt,
         responder: async_channel::Sender<ConflictAction>,
     },
+    GitManager(Box<GitManagerState>),
     Preferences,
     Shortcuts,
     About,
