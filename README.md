@@ -127,4 +127,6 @@ cargo test --workspace
 
 Licensed under the [GPL-3.0-or-later](LICENSE) license.
 
+---
+
 Made By c1ph3r
