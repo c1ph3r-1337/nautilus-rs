@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.gnome.NautilusRs
+Exec=/usr/local/bin/nautilus-rs --new-window

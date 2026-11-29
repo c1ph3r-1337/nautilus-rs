@@ -1,0 +1,28 @@
+[package]
+name = "nautilus-xdg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+chrono.workspace = true
+compact_str.workspace = true
+futures.workspace = true
+infer.workspace = true
+log.workspace = true
+nautilus-core = { path = "../nautilus-core" }
+notify.workspace = true
+parking_lot.workspace = true
+quick-xml.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol.workspace = true
+thiserror.workspace = true
+urlencoding.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

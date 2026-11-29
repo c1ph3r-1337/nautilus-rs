@@ -1,0 +1,25 @@
+[package]
+name = "nautilus-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nautilus-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+env_logger.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+log.workspace = true
+nautilus-core = { path = "../nautilus-core" }
+nautilus-thumbs = { path = "../nautilus-thumbs" }
+nautilus-ui = { path = "../nautilus-ui" }
+nautilus-xdg = { path = "../nautilus-xdg" }
+parking_lot.workspace = true
+rpassword.workspace = true
+smol.workspace = true
+zbus.workspace = true

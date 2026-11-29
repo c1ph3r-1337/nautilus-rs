@@ -1,0 +1,17 @@
+[Desktop Entry]
+Name=Files (nautilus-rs)
+GenericName=File Manager
+Comment=Pure-Rust GPUI File Manager
+Exec=/usr/local/bin/nautilus-rs %U
+Icon=org.gnome.Nautilus
+Terminal=false
+Type=Application
+StartupNotify=true
+StartupWMClass=org.gnome.NautilusRs
+Categories=GNOME;GTK;Utility;Core;FileManager;
+MimeType=inode/directory;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=/usr/local/bin/nautilus-rs --new-window

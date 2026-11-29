@@ -1,0 +1,21 @@
+[package]
+name = "nautilus-thumbs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+compact_str.workspace = true
+gpui.workspace = true
+image.workspace = true
+log.workspace = true
+lru.workspace = true
+md-5.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nautilus-core",
+    "crates/nautilus-xdg",
+    "crates/nautilus-thumbs",
+    "crates/nautilus-ui",
+    "crates/nautilus-app",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+gpui = { git = "https://github.com/zed-industries/zed.git", rev = "6b733d105896a20924bd4aba87bd7baa20b62ac6", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "6b733d105896a20924bd4aba87bd7baa20b62ac6", default-features = false, features = ["font-kit", "wayland", "x11"] }
+
+smol = "2.0"
+futures = "0.3.32"
+async-channel = "2.5.0"
+rayon = "1.10"
+parking_lot = "0.12.1"
+compact_str = "0.9"
+smallvec = { version = "1.6", features = ["union", "const_new"] }
+bitflags = "2.6.0"
+rustix = { version = "1.1", features = ["fs", "process", "system"] }
+notify = "8"
+ignore = "0.4.22"
+nucleo-matcher = "0.3"
+chrono = { version = "0.4", features = ["clock"] }
+thiserror = "2.0.12"
+anyhow = "1.0.86"
+log = "0.4.16"
+env_logger = "0.11"
+argon2 = "0.5"
+chacha20poly1305 = { version = "0.10", features = ["stream"] }
+zeroize = { version = "1.8", features = ["derive"] }
+rand = "0.8"
+rpassword = "7"
+
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+quick-xml = "0.38"
+serde = { version = "1.0.221", features = ["derive", "rc"] }
+serde_json = "1.0.144"
+urlencoding = "2.1.2"
+infer = "0.16"
+image = { version = "0.25.1", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico"] }
+md-5 = "0.10"
+lru = "0.16"
+zip = { version = "3.0", default-features = false, features = ["deflate-flate2", "aes-crypto"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+tar = "0.4"
+ruzstd = "0.9"
+lzma-rs = "0.3"
+unicode-segmentation = "1.10"
+
+[patch.crates-io]
+async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd71e4e94fbda54ce6302444de14f4d190e" }
+calloop = { git = "https://github.com/zed-industries/calloop" }
+notify = { git = "https://github.com/zed-industries/notify", rev = "faecbc33db4f59313e5225ef766bfd9e54a54cfd" }
+notify-types = { git = "https://github.com/zed-industries/notify", rev = "faecbc33db4f59313e5225ef766bfd9e54a54cfd" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

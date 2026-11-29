@@ -1,0 +1,13 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Editor & OS metadata
+*.swp
+*.swo
+.DS_Store
+.vscode/
+.idea/
+
+# Local developer overrides
+.cargo/config.toml
