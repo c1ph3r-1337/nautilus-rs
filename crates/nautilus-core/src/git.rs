@@ -45,15 +45,13 @@ impl GitFolderSummary {
 
     pub fn status_badge(&self) -> String {
         let mut parts = Vec::new();
-        if !self.has_upstream && self.has_commits {
-            parts.push("Not pushed".to_string());
-        } else {
-            if self.ahead > 0 {
-                parts.push(format!("↑{}", self.ahead));
-            }
-            if self.behind > 0 {
-                parts.push(format!("↓{}", self.behind));
-            }
+        if self.ahead > 0 {
+            parts.push(format!("+{}", self.ahead));
+        } else if !self.has_upstream && self.has_commits {
+            parts.push("+1".to_string());
+        }
+        if self.behind > 0 {
+            parts.push(format!("-{}", self.behind));
         }
         let dirty = self.dirty_total();
         if dirty > 0 {
@@ -286,6 +284,21 @@ pub fn inspect_git_status_full(dir: &Path) -> Option<(GitFolderSummary, Vec<GitF
                 });
             }
         }
+    }
+
+    if summary.has_commits
+        && !summary.has_upstream
+        && let Ok(cnt) = Command::new("git")
+            .arg("-C")
+            .arg(&summary.repo_root)
+            .args(["rev-list", "--count", "HEAD"])
+            .output()
+        && cnt.status.success()
+    {
+        summary.ahead = String::from_utf8_lossy(&cnt.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(1);
     }
 
     Some((summary, changes))
@@ -893,10 +906,11 @@ mod tests {
         git_stage_all(&work).unwrap();
         git_commit(&work, "Initial commit").unwrap();
 
-        // Local commit not pushed yet -> is_unpushed == true
+        // Local commit not pushed yet -> is_unpushed == true, ahead == 1
         let s1 = inspect_git_summary(&work).unwrap();
         assert!(s1.has_commits);
         assert!(!s1.has_upstream);
+        assert_eq!(s1.ahead, 1);
         assert!(s1.is_unpushed());
 
         // First push sets upstream

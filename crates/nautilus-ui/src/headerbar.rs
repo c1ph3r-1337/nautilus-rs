@@ -199,29 +199,18 @@ impl NautilusWindow {
                                     .when_some(self.tab().git_info.clone(), |bar, git| {
                                         let branch_lbl = git.branch.clone();
                                         let sum_opt = self.active_git_summary.clone();
-                                        let unpushed_badge = sum_opt.as_ref().and_then(|s| {
-                                            if !s.has_upstream && s.has_commits {
-                                                Some("Not pushed".to_string())
-                                            } else if s.ahead > 0 || s.behind > 0 {
-                                                let mut p = String::new();
-                                                if s.ahead > 0 {
-                                                    p.push_str(&format!("↑{}", s.ahead));
-                                                }
-                                                if s.behind > 0 {
-                                                    if !p.is_empty() {
-                                                        p.push(' ');
-                                                    }
-                                                    p.push_str(&format!("↓{}", s.behind));
-                                                }
-                                                Some(p)
-                                            } else {
-                                                None
-                                            }
-                                        });
+                                        let ahead = sum_opt.as_ref().map_or(0, |s| s.ahead);
+                                        let behind = sum_opt.as_ref().map_or(0, |s| s.behind);
                                         let dirty_count = sum_opt.as_ref().map_or(0, |s| s.dirty_total());
-                                        let warn_amber = 0xe5a50au32;
-                                        let has_attention = unpushed_badge.is_some() || dirty_count > 0;
-                                        let pill_tint = if has_attention { warn_amber } else { accent };
+                                        let git_ahead_green = 0x8ff0a4u32;
+                                        let git_behind_pink = 0xff8fa3u32;
+                                        let pill_tint = if behind > 0 {
+                                            git_behind_pink
+                                        } else if ahead > 0 {
+                                            git_ahead_green
+                                        } else {
+                                            accent
+                                        };
 
                                         bar.child(
                                             div()
@@ -229,13 +218,13 @@ impl NautilusWindow {
                                                 .px(px(8.0))
                                                 .py(px(3.0))
                                                 .rounded(px(6.0))
-                                                .bg(rgba((pill_tint << 8) | 0x20))
+                                                .bg(rgba((pill_tint << 8) | 0x1c))
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
                                                 .gap(px(5.0))
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(rgba((pill_tint << 8) | 0x35)))
+                                                .hover(|s| s.bg(rgba((pill_tint << 8) | 0x30)))
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.active_popover = match &this.active_popover {
@@ -252,25 +241,30 @@ impl NautilusWindow {
                                                         .text_color(rgb(pill_tint))
                                                         .child(SharedString::from(branch_lbl.as_str())),
                                                 )
-                                                .when_some(unpushed_badge, |el, badge| {
+                                                .when(ahead > 0, |el| {
                                                     el.child(
                                                         div()
-                                                            .px(px(4.0))
-                                                            .py(px(1.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(rgba((warn_amber << 8) | 0x2a))
-                                                            .text_size(px(10.0))
+                                                            .text_size(px(10.5))
                                                             .font_weight(gpui::FontWeight::BOLD)
-                                                            .text_color(rgb(warn_amber))
-                                                            .child(badge),
+                                                            .text_color(rgb(git_ahead_green))
+                                                            .child(format!("+{ahead}")),
+                                                    )
+                                                })
+                                                .when(behind > 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(rgb(git_behind_pink))
+                                                            .child(format!("-{behind}")),
                                                     )
                                                 })
                                                 .when(dirty_count > 0, |el| {
                                                     el.child(
                                                         div()
                                                             .text_size(px(10.5))
-                                                            .font_weight(gpui::FontWeight::BOLD)
-                                                            .text_color(rgb(warn_amber))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(rgb(muted))
                                                             .child(format!("•{dirty_count}")),
                                                     )
                                                 }),

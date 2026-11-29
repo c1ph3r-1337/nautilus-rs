@@ -23,6 +23,8 @@ impl NautilusWindow {
         let destructive = self.theme.destructive;
         let warn_amber = 0xe5a50au32;
         let ok_green = 0x57e389u32;
+        let git_ahead_green = 0x8ff0a4u32;
+        let git_behind_pink = 0xff8fa3u32;
         let hover = rgba((fg << 8) | 0x10);
 
         let d = &gm.dashboard;
@@ -34,18 +36,25 @@ impl NautilusWindow {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Repository".to_string());
 
-        let sync_badge = if !sum.has_upstream && sum.has_commits {
-            "Not pushed (no upstream)".to_string()
-        } else if sum.ahead > 0 && sum.behind > 0 {
-            format!("↑{} ahead · ↓{} behind", sum.ahead, sum.behind)
+        let sync_badge = if sum.ahead > 0 && sum.behind > 0 {
+            format!("+{} ahead · -{} behind", sum.ahead, sum.behind)
         } else if sum.ahead > 0 {
-            format!("↑{} commit(s) ahead", sum.ahead)
+            format!("+{} commit(s) ahead", sum.ahead)
+        } else if !sum.has_upstream && sum.has_commits {
+            "Not pushed (no upstream)".to_string()
         } else if sum.behind > 0 {
-            format!("↓{} commit(s) behind", sum.behind)
+            format!("-{} commit(s) behind", sum.behind)
         } else if !sum.has_commits {
             "Empty repository".to_string()
         } else {
             "Synced with remote".to_string()
+        };
+        let sync_tint = if sum.behind > 0 {
+            git_behind_pink
+        } else if sum.ahead > 0 || sum.is_unpushed() {
+            git_ahead_green
+        } else {
+            accent
         };
         let needs_push = sum.is_unpushed();
 
@@ -1063,10 +1072,10 @@ impl NautilusWindow {
                                             .px(px(8.0))
                                             .py(px(3.0))
                                             .rounded(px(6.0))
-                                            .bg(rgba((if needs_push { warn_amber } else { accent } << 8) | 0x22))
+                                            .bg(rgba((sync_tint << 8) | 0x22))
                                             .text_size(px(11.5))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(if needs_push { warn_amber } else { accent }))
+                                            .text_color(rgb(sync_tint))
                                             .child(sync_badge),
                                     ),
                             )

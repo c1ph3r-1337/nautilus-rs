@@ -12,7 +12,7 @@ Most Linux file managers stop at copying files and rendering thumbnails. `nautil
 | :--- | :--- | :--- |
 | **Rendering Stack** | CPU / GTK widget trees | **GPUI** GPU-accelerated virtualized Grid & List views (Wayland / X11) |
 | **Password-Locked Vaults** | Usually missing or external scripts | Built-in **Argon2id + XChaCha20-Poly1305** chunked `.nautilus-vault.nlk` encryption + `chmod 000` (terminal-enforced) + **Session Auto-Relock** |
-| **Git Status & Operations** | External plugins or Git-ignorant | Native **`Not pushed` / `↑N` ahead / `↓M` behind / `•K` dirty** badges on folders & headerbar, per-file `M`/`+`/`?` badges, **4-tab Git Center** (`Changes & Commit`, `History` + `Inspect` + `Revert`, `Branches & Remotes`, `Stash & Backups`) |
+| **Git Status & Operations** | External plugins or Git-ignorant | Clean **`+N` ahead** (light green) & **`-N` behind** (light pinkish red) commit indicators on folders & headerbar, per-file `M`/`+`/`?` badges, **4-tab Git Center** (`Changes & Commit`, `History` + `Inspect` + `Revert`, `Branches & Remotes`, `Stash & Backups`) |
 | **Repo Backups** | Manual CLI tarball / bundle | 1-click **`.bundle`** (full Git history) & **`.tar.gz`** snapshots saved into `~/Backups/nautilus-git/<repo>/` |
 | **Undo / Redo** | Often incomplete or absent | Symmetric **`Ctrl+Z` / `Ctrl+Shift+Z`** stack across Copy, Cut/Move, Drag & Drop Move, New Folder, Rename, and Trash |
 | **Cut / Copy Visuals** | Subtle or no item cue | Dimmed `opacity` + **`Cut`** badge, highlighted **`Copied`** badge, and floating bottom-left clipboard action bar (`Move Here` / `Paste Here` / `Clear`) |
@@ -26,7 +26,7 @@ Most Linux file managers stop at copying files and rendering thumbnails. `nautil
    - With **Auto re-lock** enabled (on by default when unlocking), closing the window or navigating all tabs out of the unlocked vault automatically re-locks the folder using a zeroized in-memory secret (`Zeroizing<String>`), while an in-view banner offers 1-click **Lock Now** and **Remove Lock**.
 
 2. **Full Git Center, Unpushed Commit Warnings & Snapshots**
-   - **Folder & Headerbar Badges**: Immediately see in Grid/List view and the `⎇ <branch>` headerbar pill when a repository has unpushed local commits (**`Not pushed`**, **`↑N`**), incoming upstream commits (**`↓N`**), or uncommitted edits (**`•N`**), plus per-file **`M`** / **`+`** / **`?`** status badges inside a repo.
+   - **Folder & Headerbar Badges**: Immediately see clean bottom-right commit deltas on Git folders and in the `⎇ <branch>` headerbar pill (**`+N`** ahead/unpushed in light green, **`-N`** behind/to-pull in light pinkish red), plus uncommitted counts and per-file **`M`** / **`+`** / **`?`** status badges inside open repos.
    - **Direct Context-Menu & Popover Actions**: `Git Center...`, `Git Sync (Pull & Push)`, `Git Push`, `Git Pull`, `Git Fetch`, `Git Backup (.bundle)`, and `Initialize Git Repository` on plain folders.
    - **Interactive 4-Tab Git Center Modal**:
      - **Changes & Commit**: Stage / Unstage / Stage All / Unstage All / Discard per-file changes, inspect inline diffs, and **Commit** or **Commit & Push**.

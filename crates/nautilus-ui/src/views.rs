@@ -1020,30 +1020,40 @@ impl NautilusWindow {
                                                     )
                                                 })
                                                 .when_some(git_sum, |icon_wrap, gs| {
-                                                    let dirty = gs.dirty_total();
-                                                    let unpushed = gs.is_unpushed();
-                                                    let show_badge = unpushed || gs.behind > 0 || dirty > 0;
-                                                    let badge_color = if unpushed || dirty > 0 {
-                                                        0xe5a50au32
-                                                    } else {
-                                                        accent
-                                                    };
-                                                    icon_wrap.when(show_badge, |iw| {
+                                                    let ahead = gs.ahead;
+                                                    let behind = gs.behind;
+                                                    let git_ahead_green = 0x8ff0a4u32;
+                                                    let git_behind_pink = 0xff8fa3u32;
+                                                    icon_wrap.when(ahead > 0 || behind > 0, |iw| {
                                                         iw.child(
                                                             div()
                                                                 .absolute()
-                                                                .right(px(-4.0))
+                                                                .right(px(-3.0))
                                                                 .bottom(px(-2.0))
-                                                                .px(px(5.0))
-                                                                .py(px(1.5))
-                                                                .rounded(px(5.0))
-                                                                .bg(rgb(0x1f2529))
-                                                                .border(px(1.0))
-                                                                .border_color(rgba((badge_color << 8) | 0x99))
-                                                                .text_size(px(9.5))
+                                                                .px(px(4.5))
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(rgba(0x1014189e))
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(4.0))
+                                                                .text_size(px(10.0))
                                                                 .font_weight(gpui::FontWeight::BOLD)
-                                                                .text_color(rgb(badge_color))
-                                                                .child(gs.status_badge()),
+                                                                .when(ahead > 0, |row| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .text_color(rgb(git_ahead_green))
+                                                                            .child(format!("+{ahead}")),
+                                                                    )
+                                                                })
+                                                                .when(behind > 0, |row| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .text_color(rgb(git_behind_pink))
+                                                                            .child(format!("-{behind}")),
+                                                                    )
+                                                                }),
                                                         )
                                                     })
                                                 })
@@ -1456,31 +1466,43 @@ impl NautilusWindow {
                                                 )
                                             })
                                             .when(is_git, |el| {
-                                                let (lbl, pill_c) = if let Some(ref gs) = git_sum {
-                                                    let needs_attn = gs.is_unpushed()
-                                                        || gs.behind > 0
-                                                        || gs.dirty_total() > 0;
-                                                    let text = if !gs.has_upstream && gs.has_commits {
-                                                        format!("{} · Not pushed", gs.branch)
-                                                    } else if needs_attn {
-                                                        format!("{} · {}", gs.branch, gs.status_badge())
-                                                    } else {
-                                                        format!("{} ✓", gs.branch)
-                                                    };
-                                                    (text, if needs_attn { 0xe5a50au32 } else { accent })
-                                                } else {
-                                                    ("git".to_string(), accent)
-                                                };
+                                                let git_ahead_green = 0x8ff0a4u32;
+                                                let git_behind_pink = 0xff8fa3u32;
+                                                let branch_lbl = git_sum
+                                                    .as_ref()
+                                                    .map(|gs| gs.branch.to_string())
+                                                    .unwrap_or_else(|| "git".to_string());
+                                                let ahead = git_sum.as_ref().map_or(0, |gs| gs.ahead);
+                                                let behind = git_sum.as_ref().map_or(0, |gs| gs.behind);
                                                 el.child(
                                                     div()
                                                         .px(px(6.0))
                                                         .py(px(1.5))
                                                         .rounded(px(4.0))
-                                                        .bg(rgba((pill_c << 8) | 0x20))
+                                                        .bg(rgba((accent << 8) | 0x18))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(5.0))
                                                         .text_size(px(10.5))
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(pill_c))
-                                                        .child(lbl),
+                                                        .child(div().text_color(rgb(accent)).child(branch_lbl))
+                                                        .when(ahead > 0, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(rgb(git_ahead_green))
+                                                                    .child(format!("+{ahead}")),
+                                                            )
+                                                        })
+                                                        .when(behind > 0, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(rgb(git_behind_pink))
+                                                                    .child(format!("-{behind}")),
+                                                            )
+                                                        }),
                                                 )
                                             })
                                             .children(emblem.map(|e| render_symbolic_icon(e, 12.0, muted))),

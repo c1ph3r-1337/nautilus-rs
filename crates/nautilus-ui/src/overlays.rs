@@ -234,19 +234,25 @@ impl NautilusWindow {
                     .map(|s| s.repo_root.clone())
                     .or_else(|| self.tab().location.as_path().cloned())
                     .unwrap_or_else(|| self.user_dirs.home.clone());
-                let warn_amber = 0xe5a50au32;
+                let git_ahead_green = 0x8ff0a4u32;
+                let git_behind_pink = 0xff8fa3u32;
                 let sync_status = match &sum_opt {
+                    Some(s) if s.ahead > 0 && s.behind > 0 => {
+                        format!("+{} ahead, -{} behind remote", s.ahead, s.behind)
+                    }
+                    Some(s) if s.ahead > 0 => format!("+{} commit(s) ahead (unpushed)", s.ahead),
                     Some(s) if !s.has_upstream && s.has_commits => {
                         "Local commits not pushed yet (no upstream)".to_string()
                     }
-                    Some(s) if s.ahead > 0 && s.behind > 0 => {
-                        format!("{} ahead, {} behind remote", s.ahead, s.behind)
-                    }
-                    Some(s) if s.ahead > 0 => format!("{} commit(s) ahead (not pushed)", s.ahead),
-                    Some(s) if s.behind > 0 => format!("{} commit(s) behind remote", s.behind),
+                    Some(s) if s.behind > 0 => format!("-{} commit(s) behind remote", s.behind),
                     Some(s) if !s.has_commits => "Empty repository (no commits yet)".to_string(),
                     Some(_) => "Up to date with remote".to_string(),
                     None => "Checking remote status…".to_string(),
+                };
+                let sync_tint = match &sum_opt {
+                    Some(s) if s.behind > 0 => Some(git_behind_pink),
+                    Some(s) if s.ahead > 0 || (!s.has_upstream && s.has_commits) => Some(git_ahead_green),
+                    _ => None,
                 };
                 let dirty_line = sum_opt.as_ref().map(|s| {
                     format!(
@@ -335,18 +341,10 @@ impl NautilusWindow {
                                     .px(px(10.0))
                                     .py(px(7.0))
                                     .rounded(px(8.0))
-                                    .bg(rgba((if sum_opt.as_ref().is_some_and(|s| s.is_unpushed()) {
-                                        warn_amber
-                                    } else {
-                                        accent
-                                    } << 8) | 0x1a))
+                                    .bg(rgba((sync_tint.unwrap_or(accent) << 8) | 0x1a))
                                     .text_size(px(12.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if sum_opt.as_ref().is_some_and(|s| s.is_unpushed()) {
-                                        warn_amber
-                                    } else {
-                                        fg
-                                    }))
+                                    .text_color(rgb(sync_tint.unwrap_or(fg)))
                                     .child(sync_status),
                             )
                             .when_some(dirty_line, |c, dl| {
@@ -931,10 +929,10 @@ impl NautilusWindow {
                                 let gd_pull = gd.clone();
                                 let gd_backup = gd;
                                 let push_lbl = match git_ctx_sum {
+                                    Some(ref s) if s.ahead > 0 => format!("Git Push (+{})", s.ahead),
                                     Some(ref s) if !s.has_upstream && s.has_commits => {
                                         "Git Push (Not pushed)".to_string()
                                     }
-                                    Some(ref s) if s.ahead > 0 => format!("Git Push (↑{})", s.ahead),
                                     _ => "Git Push".to_string(),
                                 };
                                 m.child(div().my(px(4.0)).mx(px(6.0)).h(px(1.0)).bg(sep))
