@@ -95,10 +95,15 @@ fn main() -> ExitCode {
             }
             "--portal-daemon" => portal_daemon = true,
             "--new-window" => {}
-            s if s.starts_with('-') => {}
+            s if s.starts_with('-') => {
+                log::warn!("Ignoring unknown CLI flag: {s}");
+            }
             s => {
-                let raw = s.strip_prefix("file://").unwrap_or(s);
-                let pb = PathBuf::from(raw);
+                let raw = s
+                    .strip_prefix("file://localhost")
+                    .or_else(|| s.strip_prefix("file://"))
+                    .unwrap_or(s);
+                let pb = decode_cli_path(raw);
                 initial_paths.push(pb.canonicalize().unwrap_or(pb));
             }
         }
@@ -201,7 +206,7 @@ fn main() -> ExitCode {
             if let Some((cfg, init_name)) = cli_chooser {
                 let title = cfg.title.clone();
                 let bounds = Bounds::centered(None, size(px(1080.0), px(640.0)), cx);
-                cx.open_window(
+                if let Err(err) = cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         window_min_size: Some(size(px(640.0), px(420.0))),
@@ -234,11 +239,12 @@ fn main() -> ExitCode {
                             )
                         })
                     },
-                )
-                .expect("Failed to open GPUI chooser window");
+                ) {
+                    log::error!("Failed to open GPUI chooser window: {err}");
+                }
             } else {
                 let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
-                cx.open_window(
+                if let Err(err) = cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         window_min_size: Some(size(px(640.0), px(420.0))),
@@ -270,8 +276,9 @@ fn main() -> ExitCode {
                             )
                         })
                     },
-                )
-                .expect("Failed to open GPUI window");
+                ) {
+                    log::error!("Failed to open GPUI window: {err}");
+                }
             }
 
             cx.activate(true);
@@ -279,6 +286,27 @@ fn main() -> ExitCode {
     });
 
     ExitCode::SUCCESS
+}
+
+fn decode_cli_path(raw: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(out))
 }
 
 fn open_portal_chooser_window(

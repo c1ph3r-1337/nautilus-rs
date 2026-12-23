@@ -658,7 +658,9 @@ impl Element for TextInputElement {
         if let Some(sel) = prepaint.selection.take() {
             window.paint_quad(sel);
         }
-        let line = prepaint.line.take().unwrap();
+        let Some(line) = prepaint.line.take() else {
+            return;
+        };
         let _ = line.paint(bounds.origin, window.line_height(), gpui::TextAlign::Left, None, window, cx);
         if focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()

@@ -7,18 +7,19 @@ use gpui::{
     KeyDownEvent, MouseButton, Pixels, Point, SharedString, Window, div, prelude::*, px, rgb,
 };
 use nautilus_core::{
-    ArchiveFormat, ConflictAction, DirSnapshot, DirWatcher, FileEntry, GitFileChange,
-    GitFolderSummary, JobKind, JobProgress, SearchEvent, SortColumn, TrashDirs, UndoAction,
-    UndoStack, WatchEvent, copy_or_move_items, create_archive_with_password, create_folder,
-    delete_from_trash, delete_permanently, empty_trash, extract_archive, filter_snapshot,
-    git_backup_dir_for, git_checkout_branch, git_commit, git_create_archive_backup,
-    git_create_branch, git_create_bundle_backup, git_create_tag, git_delete_branch,
-    git_diff_file, git_discard_path, git_fetch, git_init, git_merge_branch, git_pull, git_push,
-    git_revert_commit, git_set_remote, git_show_commit, git_stage_all, git_stage_path,
-    git_stash_apply, git_stash_drop, git_stash_pop, git_stash_push, git_sync, git_unstage_all,
-    git_unstage_path, inspect_git_repo, inspect_git_status_full, inspect_git_summary,
-    is_folder_locked, list_archive_entries, list_trash, load_git_dashboard, lock_folder,
-    rename_entry, restore_from_trash, scan_directory, search_recursive, trash_paths, unlock_folder,
+    ArchiveFormat, ConflictAction, ConflictResponse, DirSnapshot, DirWatcher, FileEntry,
+    GitFileChange, GitFolderSummary, JobKind, JobProgress, ScanProgress, SearchEvent, SortColumn,
+    TrashDirs, UndoAction, UndoStack, WatchEvent, copy_or_move_items, create_archive_with_password,
+    create_folder, delete_from_trash, delete_permanently, empty_trash, extract_archive,
+    filter_snapshot, git_backup_dir_for, git_checkout_branch, git_commit,
+    git_create_archive_backup, git_create_branch, git_create_bundle_backup, git_create_tag,
+    git_delete_branch, git_diff_file, git_discard_path, git_fetch, git_init, git_merge_branch,
+    git_pull, git_push, git_revert_commit, git_set_remote, git_show_commit, git_stage_all,
+    git_stage_path, git_stash_apply, git_stash_drop, git_stash_pop, git_stash_push, git_sync,
+    git_unstage_all, git_unstage_path, inspect_git_repo, inspect_git_status_full,
+    inspect_git_summary, is_folder_locked, list_archive_entries, list_trash, load_git_dashboard,
+    lock_folder, rename_entry, restore_from_trash, scan_directory_streaming, search_recursive,
+    trash_paths, unlock_folder,
 };
 use nautilus_thumbs::{ThumbKey, ThumbnailManager};
 use nautilus_xdg::{
@@ -76,8 +77,10 @@ pub struct NautilusWindow {
     pub active_modal: Option<ActiveModal>,
     pub toast: Option<ToastNotice>,
     pub jobs: Vec<JobProgress>,
+    pub job_cancels: HashMap<u64, Arc<AtomicBool>>,
     pub next_job_id: u64,
     pub drag_select: Option<DragSelectState>,
+    pub pending_click_narrow: Option<usize>,
     pub last_grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub compress_format: ArchiveFormat,
     pub hovered_sidebar: Option<String>,
@@ -202,8 +205,10 @@ impl NautilusWindow {
             active_modal: None,
             toast: None,
             jobs: Vec::new(),
+            job_cancels: HashMap::new(),
             next_job_id: 1,
             drag_select: None,
+            pending_click_narrow: None,
             last_grid_bounds: Rc::new(Cell::new(None)),
             compress_format: ArchiveFormat::Zip,
             hovered_sidebar: None,
@@ -487,16 +492,34 @@ impl NautilusWindow {
         .detach();
     }
 
+    fn save_current_history_view(&mut self) {
+        let sel_paths = self.selected_paths();
+        let tab = self.tab_mut();
+        let scroll_y = f32::from(tab.scroll_handle.0.borrow().base_handle.offset().y);
+        let idx = tab.history_idx;
+        if idx < tab.history_scroll.len() {
+            tab.history_scroll[idx] = scroll_y;
+        }
+        if idx < tab.history_selection.len() {
+            tab.history_selection[idx] = sel_paths;
+        }
+    }
+
     pub fn navigate_to(&mut self, loc: Location, cx: &mut Context<Self>) {
         self.active_popover = None;
         self.editing_path = false;
-        let tab = self.tab_mut();
-        if tab.location == loc {
+        if self.tab().location == loc {
             self.load_active_tab(cx);
             return;
         }
+        self.save_current_history_view();
+        let tab = self.tab_mut();
         tab.history.truncate(tab.history_idx + 1);
+        tab.history_scroll.truncate(tab.history_idx + 1);
+        tab.history_selection.truncate(tab.history_idx + 1);
         tab.history.push(loc.clone());
+        tab.history_scroll.push(0.0);
+        tab.history_selection.push(Vec::new());
         tab.history_idx = tab.history.len() - 1;
         tab.location = loc;
         tab.search_active = false;
@@ -511,6 +534,14 @@ impl NautilusWindow {
     }
 
     pub fn load_active_tab(&mut self, cx: &mut Context<Self>) {
+        self.load_active_tab_with_restore(None, cx);
+    }
+
+    fn load_active_tab_with_restore(
+        &mut self,
+        restore: Option<(f32, Vec<PathBuf>)>,
+        cx: &mut Context<Self>,
+    ) {
         let tab_idx = self.active_tab;
         let tab_id = self.tabs[tab_idx].id;
         if let Some(prev) = self.tabs[tab_idx].scan_cancel.take() {
@@ -529,51 +560,150 @@ impl NautilusWindow {
             let _ = w.watch_dir(p);
         }
 
+        if let Location::Path(dir) = loc {
+            let starred_ref = self.starred.clone();
+            let (batch_tx, batch_rx) = async_channel::unbounded::<ScanProgress>();
+            let cancel_bg = cancel.clone();
+            let dir_bg = dir.clone();
+
+            self.tabs[tab_idx].snapshot = DirSnapshot::empty(dir.clone());
+            self.tabs[tab_idx].sorted_indices.clear();
+            self.tabs[tab_idx].selected.clear();
+
+            let (done_tx, done_rx) =
+                async_channel::bounded::<(Result<(), String>, Option<nautilus_core::GitRepoInfo>)>(1);
+
+            cx.background_executor()
+                .spawn(async move {
+                    let git = inspect_git_repo(&dir_bg);
+                    let res = scan_directory_streaming(dir_bg, cancel_bg, batch_tx)
+                        .map_err(|e| e.to_string());
+                    let _ = done_tx.send_blocking((res, git));
+                })
+                .detach();
+
+            cx.spawn(async move |this, cx| {
+                let mut first_batch = true;
+                while let Ok(progress) = batch_rx.recv().await {
+                    match progress {
+                        ScanProgress::Batch {
+                            mut entries,
+                            dir_count,
+                            file_count,
+                            total_bytes,
+                        } => {
+                            if cancel.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            for e in &mut entries {
+                                let p = e.resolve_path(&dir);
+                                if starred_ref.is_starred(&p) {
+                                    e.flags.insert(nautilus_core::EntryFlags::IS_STARRED);
+                                }
+                            }
+                            let _ = this.update(cx, |win, cx| {
+                                let Some(tab) = win.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                                    return;
+                                };
+                                if first_batch {
+                                    tab.snapshot.entries.clear();
+                                    tab.snapshot.dir_count = 0;
+                                    tab.snapshot.file_count = 0;
+                                    tab.snapshot.total_bytes = 0;
+                                    first_batch = false;
+                                }
+                                tab.snapshot.entries.extend(entries);
+                                tab.snapshot.dir_count += dir_count;
+                                tab.snapshot.file_count += file_count;
+                                tab.snapshot.total_bytes =
+                                    tab.snapshot.total_bytes.saturating_add(total_bytes);
+                                tab.recompute_sort(win.prefs.sort, win.prefs.show_hidden);
+                                cx.notify();
+                            });
+                        }
+                        ScanProgress::Finished => break,
+                    }
+                }
+                let Ok((res, git_info)) = done_rx.recv().await else {
+                    return;
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let _ = this.update(cx, |win, cx| {
+                    let Some(tab) = win.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                        return;
+                    };
+                    tab.is_loading = false;
+                    tab.git_info = git_info;
+                    match res {
+                        Ok(()) => {
+                            tab.error = None;
+                            if let Some((scroll_y, sel_paths)) = restore {
+                                if !sel_paths.is_empty() {
+                                    let parent_dir = tab.snapshot.dir.as_ref();
+                                    for (didx, &raw_idx) in tab.sorted_indices.iter().enumerate() {
+                                        if let Some(e) = tab.snapshot.entries.get(raw_idx) {
+                                            let p = e.resolve_path(parent_dir);
+                                            if sel_paths.contains(&p) {
+                                                tab.selected.insert(didx);
+                                            }
+                                        }
+                                    }
+                                }
+                                let cur = tab.scroll_handle.0.borrow().base_handle.offset();
+                                tab.scroll_handle
+                                    .0
+                                    .borrow()
+                                    .base_handle
+                                    .set_offset(gpui::point(cur.x, px(scroll_y)));
+                            }
+                            win.refresh_git_statuses_for_active_tab(cx);
+                        }
+                        Err(msg) => {
+                            tab.snapshot = DirSnapshot::empty(PathBuf::new());
+                            tab.sorted_indices.clear();
+                            tab.error = Some(msg.clone());
+                            win.show_error_alert("Unable to open folder", msg, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
         let trash_dirs = self.trash_dirs.clone();
         let starred_entries = if matches!(loc, Location::Starred) {
             Some(self.starred.entries())
         } else {
             None
         };
-        let starred_ref = self.starred.clone();
 
         cx.spawn(async move |this, cx| {
-            let (result, git_info): (Result<DirSnapshot, String>, Option<nautilus_core::GitRepoInfo>) = cx
+            let result: Result<DirSnapshot, String> = cx
                 .background_executor()
                 .spawn(async move {
                     match loc {
-                        Location::Path(dir) => {
-                            let git = inspect_git_repo(&dir);
-                            let res = match scan_directory(&dir, &cancel) {
-                                Ok(mut snap) => {
-                                    for e in &mut snap.entries {
-                                        let p = e.resolve_path(&dir);
-                                        if starred_ref.is_starred(&p) {
-                                            e.flags.insert(nautilus_core::EntryFlags::IS_STARRED);
-                                        }
-                                    }
-                                    Ok(snap)
-                                }
-                                Err(e) => Err(e.to_string()),
-                            };
-                            (res, git)
-                        }
+                        Location::Path(_) => unreachable!(),
                         Location::Recent => {
                             let entries = load_recent_entries(150);
                             let mut snap = DirSnapshot::empty(PathBuf::from("recent:///"));
                             snap.file_count = entries.len();
                             snap.entries = entries;
-                            (Ok(snap), None)
+                            Ok(snap)
                         }
                         Location::Starred => {
                             let entries = starred_entries.unwrap_or_default();
                             let mut snap = DirSnapshot::empty(PathBuf::from("starred:///"));
                             snap.file_count = entries.len();
                             snap.entries = entries;
-                            (Ok(snap), None)
+                            Ok(snap)
                         }
                         Location::Network => {
-                            (Ok(DirSnapshot::empty(PathBuf::from("network:///"))), None)
+                            Ok(DirSnapshot::empty(PathBuf::from("network:///")))
                         }
                         Location::Trash => match list_trash(&trash_dirs) {
                             Ok(items) => {
@@ -582,9 +712,9 @@ impl NautilusWindow {
                                 let mut snap = DirSnapshot::empty(trash_dirs.files);
                                 snap.file_count = entries.len();
                                 snap.entries = entries;
-                                (Ok(snap), None)
+                                Ok(snap)
                             }
-                            Err(e) => (Err(e.to_string()), None),
+                            Err(e) => Err(e.to_string()),
                         },
                     }
                 })
@@ -595,25 +725,26 @@ impl NautilusWindow {
                     return;
                 };
                 tab.is_loading = false;
-                tab.git_info = git_info;
+                tab.git_info = None;
                 match result {
                     Ok(snap) => {
                         tab.snapshot = snap;
                         tab.error = None;
                         tab.recompute_sort(win.prefs.sort, win.prefs.show_hidden);
-                        win.refresh_git_statuses_for_active_tab(cx);
+                        if let Some((scroll_y, _)) = restore {
+                            let cur = tab.scroll_handle.0.borrow().base_handle.offset();
+                            tab.scroll_handle
+                                .0
+                                .borrow()
+                                .base_handle
+                                .set_offset(gpui::point(cur.x, px(scroll_y)));
+                        }
                     }
                     Err(msg) => {
-                        if !msg.contains("cancelled") {
-                            tab.snapshot = DirSnapshot::empty(PathBuf::new());
-                            tab.sorted_indices.clear();
-                            tab.error = Some(msg.clone());
-                            win.show_error_alert(
-                                "Oops! Something went wrong.",
-                                "Don't have permission to access the requested location.",
-                                cx,
-                            );
-                        }
+                        tab.snapshot = DirSnapshot::empty(PathBuf::new());
+                        tab.sorted_indices.clear();
+                        tab.error = Some(msg.clone());
+                        win.show_error_alert("Unable to open location", msg, cx);
                     }
                 }
                 cx.notify();
@@ -637,28 +768,40 @@ impl NautilusWindow {
     }
 
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
-        let tab = self.tab_mut();
-        if tab.history_idx > 0 {
+        if self.tab().history_idx > 0 {
+            self.save_current_history_view();
+            let tab = self.tab_mut();
             tab.history_idx -= 1;
-            tab.location = tab.history[tab.history_idx].clone();
+            let idx = tab.history_idx;
+            tab.location = tab.history[idx].clone();
+            let restore = (
+                tab.history_scroll.get(idx).copied().unwrap_or(0.0),
+                tab.history_selection.get(idx).cloned().unwrap_or_default(),
+            );
             tab.search_active = false;
             tab.search_mode = SearchMode::HeaderBar;
             tab.is_searching = false;
-            self.load_active_tab(cx);
+            self.load_active_tab_with_restore(Some(restore), cx);
             self.mark_entered_session_vaults();
             self.relock_unvisited_vaults(cx);
         }
     }
 
     pub fn go_forward(&mut self, cx: &mut Context<Self>) {
-        let tab = self.tab_mut();
-        if tab.history_idx + 1 < tab.history.len() {
+        if self.tab().history_idx + 1 < self.tab().history.len() {
+            self.save_current_history_view();
+            let tab = self.tab_mut();
             tab.history_idx += 1;
-            tab.location = tab.history[tab.history_idx].clone();
+            let idx = tab.history_idx;
+            tab.location = tab.history[idx].clone();
+            let restore = (
+                tab.history_scroll.get(idx).copied().unwrap_or(0.0),
+                tab.history_selection.get(idx).cloned().unwrap_or_default(),
+            );
             tab.search_active = false;
             tab.search_mode = SearchMode::HeaderBar;
             tab.is_searching = false;
-            self.load_active_tab(cx);
+            self.load_active_tab_with_restore(Some(restore), cx);
             self.mark_entered_session_vaults();
             self.relock_unvisited_vaults(cx);
         }
@@ -989,19 +1132,43 @@ impl NautilusWindow {
         &mut self,
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
-        is_copy: bool,
+        force_copy: bool,
         cx: &mut Context<Self>,
     ) {
         if sources.is_empty() || !dest_dir.is_dir() {
             return;
         }
+        let dst_canon = std::fs::canonicalize(&dest_dir).unwrap_or_else(|_| dest_dir.clone());
+        let mut skipped_ancestor = false;
         let filtered: Vec<PathBuf> = sources
             .into_iter()
-            .filter(|s| s != &dest_dir && s.parent() != Some(dest_dir.as_path()))
+            .filter(|s| {
+                let s_canon = std::fs::canonicalize(s).unwrap_or_else(|_| s.clone());
+                let is_dir = std::fs::symlink_metadata(s).map(|m| m.is_dir()).unwrap_or(false);
+                if is_dir && dst_canon.starts_with(&s_canon) {
+                    skipped_ancestor = true;
+                    return false;
+                }
+                s != &dest_dir && s.parent() != Some(dest_dir.as_path())
+            })
             .collect();
         if filtered.is_empty() {
+            if skipped_ancestor {
+                self.show_toast("Cannot drop a folder into itself or a subfolder", false, cx);
+            }
             return;
         }
+        // Cross-mount drops default to Copy; same-mount drops default to Move.
+        let is_copy = if force_copy {
+            true
+        } else {
+            use std::os::unix::fs::MetadataExt;
+            let dst_dev = std::fs::metadata(&dest_dir).ok().map(|m| m.dev());
+            filtered.iter().any(|s| {
+                let src_dev = std::fs::symlink_metadata(s).ok().map(|m| m.dev());
+                dst_dev.is_some() && src_dev.is_some() && src_dev != dst_dev
+            })
+        };
         self.run_copy_or_move(filtered, dest_dir, !is_copy, cx);
     }
 
@@ -1019,8 +1186,9 @@ impl NautilusWindow {
         let result_paths = match cfg.kind {
             PortalChooserKind::SaveFile => {
                 let fname = self.chooser_name_input.read(cx).content.trim().to_string();
-                if fname.is_empty() {
+                if fname.is_empty() || fname.contains('/') || fname == "." || fname == ".." {
                     self.chooser = Some(cfg);
+                    self.show_toast("Invalid filename", false, cx);
                     return;
                 }
                 vec![cur_dir.join(fname)]
@@ -1184,7 +1352,7 @@ impl NautilusWindow {
         }
         let uris: Vec<String> = paths
             .iter()
-            .map(|p| format!("file://{}", p.to_string_lossy()))
+            .map(|p| encode_file_uri_bytes(p))
             .collect();
         cx.write_to_clipboard(ClipboardItem::new_string(uris.join("\n")));
         self.clipboard = ClipboardState { paths, is_cut };
@@ -1213,11 +1381,14 @@ impl NautilusWindow {
         }
         let sources = self.clipboard.paths.clone();
         let is_move = self.clipboard.is_cut;
-        if is_move {
-            self.clipboard.paths.clear();
-            self.clipboard.is_cut = false;
+        self.run_copy_or_move_internal(sources, dest_dir, is_move, is_move, cx);
+    }
+
+    pub fn cancel_job(&mut self, job_id: u64, cx: &mut Context<Self>) {
+        if let Some(flag) = self.job_cancels.get(&job_id) {
+            flag.store(true, Ordering::Relaxed);
+            self.show_toast("Cancelling operation…", false, cx);
         }
-        self.run_copy_or_move(sources, dest_dir, is_move, cx);
     }
 
     pub fn run_copy_or_move(
@@ -1225,6 +1396,17 @@ impl NautilusWindow {
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
         is_move: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_copy_or_move_internal(sources, dest_dir, is_move, false, cx);
+    }
+
+    fn run_copy_or_move_internal(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        is_move: bool,
+        clear_cut_clipboard: bool,
         cx: &mut Context<Self>,
     ) {
         let job_id = self.next_job_id;
@@ -1245,10 +1427,11 @@ impl NautilusWindow {
 
         let (prog_tx, prog_rx) = async_channel::unbounded::<(usize, usize, u64, u64, String)>();
         let (conflict_tx, conflict_rx) =
-            async_channel::unbounded::<(nautilus_core::ConflictPrompt, async_channel::Sender<ConflictAction>)>();
+            async_channel::unbounded::<(nautilus_core::ConflictPrompt, async_channel::Sender<ConflictResponse>)>();
         let (done_tx, done_rx) =
             async_channel::bounded::<anyhow::Result<Vec<(PathBuf, PathBuf)>>>(1);
         let cancel = Arc::new(AtomicBool::new(false));
+        self.job_cancels.insert(job_id, cancel.clone());
         let cancel_bg = cancel.clone();
 
         cx.background_executor()
@@ -1270,9 +1453,15 @@ impl NautilusWindow {
                     |prompt| {
                         let (resp_tx, resp_rx) = async_channel::bounded(1);
                         if conflict_tx.send_blocking((prompt, resp_tx)).is_err() {
-                            return ConflictAction::Cancel;
+                            return ConflictResponse {
+                                action: ConflictAction::Cancel,
+                                apply_to_all: false,
+                            };
                         }
-                        resp_rx.recv_blocking().unwrap_or(ConflictAction::Cancel)
+                        resp_rx.recv_blocking().unwrap_or(ConflictResponse {
+                            action: ConflictAction::Cancel,
+                            apply_to_all: false,
+                        })
                     },
                 );
                 drop(prog_tx);
@@ -1296,9 +1485,14 @@ impl NautilusWindow {
             let final_res = done_rx.recv().await.ok();
             let _ = this.update(cx, |win, cx| {
                 win.jobs.retain(|j| j.job_id != job_id);
+                win.job_cancels.remove(&job_id);
                 win.load_active_tab(cx);
                 match final_res {
                     Some(Ok(pairs)) if !pairs.is_empty() => {
+                        if clear_cut_clipboard {
+                            win.clipboard.paths.clear();
+                            win.clipboard.is_cut = false;
+                        }
                         let count = pairs.len();
                         if is_move {
                             win.undo_stack.push(UndoAction::Move { pairs });
@@ -1321,7 +1515,11 @@ impl NautilusWindow {
         cx.spawn(async move |this, cx| {
             while let Ok((prompt, responder)) = conflict_rx.recv().await {
                 let _ = this.update(cx, |win, cx| {
-                    win.active_modal = Some(ActiveModal::Conflict { prompt, responder });
+                    win.active_modal = Some(ActiveModal::Conflict {
+                        prompt,
+                        responder,
+                        apply_to_all: false,
+                    });
                     cx.notify();
                 });
             }
@@ -2019,6 +2217,19 @@ impl NautilusWindow {
         self.load_active_tab(cx);
     }
 
+    pub fn switch_to_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.active_tab = idx;
+        if let Location::Path(ref p) = self.tabs[idx].location
+            && let Some(ref mut w) = self.watcher
+        {
+            let _ = w.watch_dir(p);
+        }
+        cx.notify();
+    }
+
     pub fn close_tab_at(&mut self, idx: usize, cx: &mut Context<Self>) {
         if self.tabs.len() <= 1 {
             return;
@@ -2026,6 +2237,11 @@ impl NautilusWindow {
         self.tabs.remove(idx);
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
+        }
+        if let Location::Path(ref p) = self.tabs[self.active_tab].location
+            && let Some(ref mut w) = self.watcher
+        {
+            let _ = w.watch_dir(p);
         }
         self.relock_unvisited_vaults(cx);
         cx.notify();
@@ -2789,6 +3005,14 @@ impl Render for NautilusWindow {
                 };
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &SetListView, _, cx| {
+                this.prefs.view_mode = ViewMode::List;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SetGridView, _, cx| {
+                this.prefs.view_mode = ViewMode::Grid;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.prefs.sidebar_visible = !this.prefs.sidebar_visible;
                 cx.notify();
@@ -2890,6 +3114,25 @@ impl Render for NautilusWindow {
             )
             .children(self.render_overlays(window, cx))
     }
+}
+
+fn encode_file_uri_bytes(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::from("file://");
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes == b"/" {
+        out.push('/');
+        return out;
+    }
+    for &b in bytes {
+        if b == b'/' || b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 pub fn render_symbolic_icon(name: &str, size_px: f32, color: u32) -> AnyElement {

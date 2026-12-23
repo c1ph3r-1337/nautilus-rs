@@ -119,10 +119,11 @@ pub fn search_recursive(
                 return WalkState::Continue;
             }
             let path = dent.path();
-            let Some(name_str) = path.file_name().and_then(|s| s.to_str()) else {
+            let Some(name_os) = path.file_name() else {
                 return WalkState::Continue;
             };
-            let haystack = Utf32Str::new(name_str, &mut buf);
+            let name_lossy = name_os.to_string_lossy();
+            let haystack = Utf32Str::new(name_lossy.as_ref(), &mut buf);
             let Some(score) = pattern.score(haystack, &mut matcher) else {
                 return WalkState::Continue;
             };

@@ -140,17 +140,27 @@ pub fn scan_directory_streaming(
 
 pub fn build_entry_from_path(path: &Path, id: ProcessIdentity) -> Option<FileEntry> {
     let name_os = path.file_name()?;
+    let is_non_utf8 = name_os.to_str().is_none();
     let name = CompactString::from(name_os.to_string_lossy().as_ref());
     let lmeta = fs::symlink_metadata(path).ok()?;
-    Some(build_entry_inner(name, path, lmeta, id))
+    let mut entry = build_entry_inner(name, path, lmeta, id);
+    if is_non_utf8 {
+        entry.full_path_override = Some(Box::new(path.to_path_buf()));
+    }
+    Some(entry)
 }
 
 fn build_entry_from_direntry(de: &fs::DirEntry, id: ProcessIdentity) -> Option<FileEntry> {
     let name_os = de.file_name();
+    let is_non_utf8 = name_os.to_str().is_none();
     let name = CompactString::from(name_os.to_string_lossy().as_ref());
     let path = de.path();
     let lmeta = fs::symlink_metadata(&path).ok()?;
-    Some(build_entry_inner(name, &path, lmeta, id))
+    let mut entry = build_entry_inner(name, &path, lmeta, id);
+    if is_non_utf8 {
+        entry.full_path_override = Some(Box::new(path));
+    }
+    Some(entry)
 }
 
 fn build_entry_inner(

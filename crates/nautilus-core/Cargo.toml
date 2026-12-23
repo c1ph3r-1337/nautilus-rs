@@ -18,16 +18,11 @@ log.workspace = true
 lzma-rs.workspace = true
 notify.workspace = true
 nucleo-matcher.workspace = true
-parking_lot.workspace = true
 rand.workspace = true
-rayon.workspace = true
 rustix.workspace = true
 ruzstd.workspace = true
 serde.workspace = true
-smallvec.workspace = true
 tar.workspace = true
-thiserror.workspace = true
-urlencoding.workspace = true
 zeroize.workspace = true
 zip.workspace = true
 

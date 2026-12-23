@@ -553,6 +553,9 @@ impl NautilusWindow {
             .children(self.tabs.iter().enumerate().map(|(idx, tab)| {
                 let is_active = idx == self.active_tab;
                 let title = tab.location.title(&self.user_dirs.home);
+                let tab_drop_dir = tab.location.as_path().cloned();
+                let tab_drop_ext = tab_drop_dir.clone();
+                let drop_tint = rgba((self.theme.accent << 8) | 0x26);
                 div()
                     .id(("tab", tab.id as usize))
                     .flex_1()
@@ -568,9 +571,19 @@ impl NautilusWindow {
                     .cursor_pointer()
                     .when(is_active, |b| b.bg(active_bg))
                     .when(!is_active, |b| b.hover(|s| s.bg(hover)))
+                    .when_some(tab_drop_dir, |b, dp| {
+                        b.drag_over::<DraggedEntries>(move |s, _, _, _| s.bg(drop_tint))
+                            .on_drop(cx.listener(move |this, dragged: &DraggedEntries, _, cx| {
+                                this.handle_drop_paths(dragged.paths.to_vec(), dp.clone(), false, cx);
+                            }))
+                    })
+                    .when_some(tab_drop_ext, |b, dp| {
+                        b.on_drop(cx.listener(move |this, ext: &gpui::ExternalPaths, _, cx| {
+                            this.handle_drop_paths(ext.paths().to_vec(), dp.clone(), true, cx);
+                        }))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_tab = idx;
-                        cx.notify();
+                        this.switch_to_tab(idx, cx);
                     }))
                     .child(
                         div()

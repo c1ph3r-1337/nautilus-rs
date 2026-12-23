@@ -7,7 +7,7 @@ use gpui::{
     AnyElement, Context, CursorStyle, MouseButton, SharedString, Window, div, img, prelude::*, px,
     rgb, rgba,
 };
-use nautilus_core::{ArchiveFormat, ConflictAction, SortColumn, format_bytes};
+use nautilus_core::{ArchiveFormat, ConflictAction, ConflictResponse, SortColumn, format_bytes};
 use nautilus_xdg::{FolderKind, folder_asset_path};
 use std::os::unix::fs::PermissionsExt;
 
@@ -2541,11 +2541,12 @@ impl NautilusWindow {
                 modal_shell("", 410.0, body)
             }
 
-            ActiveModal::Conflict { prompt, responder } => {
+            ActiveModal::Conflict { prompt, responder, apply_to_all } => {
+                let apply_now = *apply_to_all;
                 let send_choice = |id: &'static str,
                                    label: &'static str,
                                    act: ConflictAction,
-                                   resp: async_channel::Sender<ConflictAction>,
+                                   resp: async_channel::Sender<ConflictResponse>,
                                    primary: bool| {
                     div()
                         .id(id)
@@ -2557,7 +2558,10 @@ impl NautilusWindow {
                         .text_size(px(13.0))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let _ = resp.try_send(act);
+                            let _ = resp.try_send(ConflictResponse {
+                                action: act,
+                                apply_to_all: apply_now,
+                            });
                             this.active_modal = None;
                             cx.notify();
                         }))
@@ -2573,6 +2577,43 @@ impl NautilusWindow {
                         format_bytes(prompt.src_size),
                         format_bytes(prompt.dst_size)
                     )))
+                    .child(
+                        div()
+                            .id("cf-apply-all")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ActiveModal::Conflict { apply_to_all, .. }) =
+                                    this.active_modal.as_mut()
+                                {
+                                    *apply_to_all = !*apply_to_all;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .size(px(16.0))
+                                    .rounded(px(4.0))
+                                    .border(px(1.5))
+                                    .border_color(rgb(if apply_now { accent } else { muted }))
+                                    .bg(rgb(if apply_now { accent } else { self.theme.window_bg }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(apply_now, |b| {
+                                        b.child(render_symbolic_icon("object-select-symbolic", 11.0, accent_fg))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(fg))
+                                    .child("Apply this action to all remaining conflicts"),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
@@ -2777,6 +2818,7 @@ impl NautilusWindow {
             .flex_col()
             .gap(px(8.0))
             .children(self.jobs.iter().map(|job| {
+                let job_id = job.job_id;
                 let pct = if job.bytes_total > 0 {
                     (job.bytes_done as f32 / job.bytes_total as f32).clamp(0.0, 1.0)
                 } else if job.items_total > 0 {
@@ -2795,10 +2837,37 @@ impl NautilusWindow {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(13.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(fg))
-                            .child(SharedString::from(job.label.as_str())),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(fg))
+                                    .child(SharedString::from(job.label.as_str())),
+                            )
+                            .child(
+                                div()
+                                    .id(("job-cancel", job_id as usize))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgba((fg << 8) | 0x12))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(self.theme.muted_fg))
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(rgb(self.theme.destructive)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.cancel_job(job_id, cx);
+                                    }))
+                                    .child("Cancel"),
+                            ),
                     )
                     .child(
                         div()

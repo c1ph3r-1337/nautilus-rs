@@ -1,7 +1,7 @@
 use compact_str::CompactString;
 use gpui::{Context, Pixels, Point, SharedString, UniformListScrollHandle, Window, div, prelude::*, px, rgb};
 use nautilus_core::{
-    ConflictAction, ConflictPrompt, DirSnapshot, GitDashboardData, GitRepoInfo, SearchMatch,
+    ConflictPrompt, ConflictResponse, DirSnapshot, GitDashboardData, GitRepoInfo, SearchMatch,
     SortColumn, SortSpec,
 };
 use nautilus_xdg::{PortalChooserKind, PortalFilter};
@@ -115,6 +115,8 @@ pub struct TabState {
     pub id: u64,
     pub location: Location,
     pub history: Vec<Location>,
+    pub history_scroll: Vec<f32>,
+    pub history_selection: Vec<Vec<PathBuf>>,
     pub history_idx: usize,
     pub snapshot: DirSnapshot,
     pub sorted_indices: Vec<usize>,
@@ -141,6 +143,8 @@ impl TabState {
         Self {
             id,
             history: vec![location.clone()],
+            history_scroll: vec![0.0],
+            history_selection: vec![Vec::new()],
             history_idx: 0,
             location,
             snapshot: DirSnapshot::empty(initial_dir),
@@ -311,7 +315,8 @@ pub enum ActiveModal {
     },
     Conflict {
         prompt: ConflictPrompt,
-        responder: async_channel::Sender<ConflictAction>,
+        responder: async_channel::Sender<ConflictResponse>,
+        apply_to_all: bool,
     },
     GitManager(Box<GitManagerState>),
     Preferences,
@@ -371,26 +376,59 @@ impl Default for PreferencesState {
 pub struct DraggedEntries {
     pub paths: Arc<[PathBuf]>,
     pub label: SharedString,
+    pub count: usize,
+    pub icon_asset: Option<SharedString>,
 }
 
 pub struct DragChip {
     pub label: SharedString,
+    pub count: usize,
+    pub icon_asset: Option<SharedString>,
     pub bg: u32,
     pub fg: u32,
+    pub accent: u32,
+    pub accent_fg: u32,
 }
 
 impl gpui::Render for DragChip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px(px(12.0))
+            .px(px(10.0))
             .py(px(6.0))
             .rounded(px(8.0))
             .bg(rgb(self.bg))
             .shadow_lg()
-            .text_size(px(12.5))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(rgb(self.fg))
-            .child(self.label.clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.0))
+            .when_some(self.icon_asset.clone(), |el, asset| {
+                el.child(
+                    gpui::img(asset)
+                        .size(px(18.0))
+                        .object_fit(gpui::ObjectFit::Contain),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(self.fg))
+                    .child(self.label.clone()),
+            )
+            .when(self.count > 1, |el| {
+                el.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(rgb(self.accent))
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(self.accent_fg))
+                        .child(self.count.to_string()),
+                )
+            })
     }
 }
 

@@ -173,6 +173,8 @@ impl NautilusWindow {
                     .is_some_and(|mp| matches!(&cur_loc, Location::Path(p) if p == mp));
                 let vol_click = vol.clone();
                 let vol_rclick_mp = vol.mount_point.clone();
+                let vol_drop_mp = vol.mount_point.clone();
+                let vol_drop_ext = vol.mount_point.clone();
                 let vol_eject = vol.clone();
                 let show_eject = vol.is_mounted && (vol.is_ejectable || !vol.is_internal);
 
@@ -190,6 +192,17 @@ impl NautilusWindow {
                     .cursor_pointer()
                     .when(is_active, |b| b.bg(active_bg))
                     .when(!is_active, |b| b.hover(|s| s.bg(hover_bg)))
+                    .when_some(vol_drop_mp, |b, mp| {
+                        b.drag_over::<DraggedEntries>(move |s, _, _, _| s.bg(drop_bg))
+                            .on_drop(cx.listener(move |this, dragged: &DraggedEntries, _, cx| {
+                                this.handle_drop_paths(dragged.paths.to_vec(), mp.clone(), false, cx);
+                            }))
+                    })
+                    .when_some(vol_drop_ext, |b, mp| {
+                        b.on_drop(cx.listener(move |this, ext: &ExternalPaths, _, cx| {
+                            this.handle_drop_paths(ext.paths().to_vec(), mp.clone(), true, cx);
+                        }))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.activate_volume(vol_click.clone(), cx);
                     }))

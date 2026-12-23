@@ -29,6 +29,7 @@ impl NautilusWindow {
         let is_starred = matches!(tab.location, Location::Starred);
         let count = tab.visible_count();
         let cur_dir_drop = tab.location.as_path().cloned();
+        let cur_dir_drop_int = cur_dir_drop.clone();
         let active_vault_root = tab
             .location
             .as_path()
@@ -44,6 +45,11 @@ impl NautilusWindow {
             .flex()
             .flex_col()
             .relative()
+            .when_some(cur_dir_drop_int, |pane, dir| {
+                pane.on_drop(cx.listener(move |this, dragged: &DraggedEntries, _, cx| {
+                    this.handle_drop_paths(dragged.paths.to_vec(), dir.clone(), false, cx);
+                }))
+            })
             .when_some(cur_dir_drop, |pane, dir| {
                 pane.on_drop(cx.listener(move |this, ext: &ExternalPaths, _, cx| {
                     this.handle_drop_paths(ext.paths().to_vec(), dir.clone(), true, cx);
@@ -874,6 +880,17 @@ impl NautilusWindow {
                                 } else {
                                     SharedString::from(name_str.as_str())
                                 };
+                                let drag_count = drag_paths.len();
+                                let drag_icon: Option<SharedString> = if entry.is_dir() {
+                                    let kind = IconIndex::folder_kind_for(
+                                        entry,
+                                        parent_dir,
+                                        &this.user_dirs,
+                                    );
+                                    Some(SharedString::from(folder_asset_path(kind, folder_color).as_str()))
+                                } else {
+                                    None
+                                };
                                 let drop_target_dir = entry_path.clone();
 
                                 cells.push(
@@ -905,12 +922,18 @@ impl NautilusWindow {
                                             DraggedEntries {
                                                 paths: drag_paths,
                                                 label: drag_label,
+                                                count: drag_count,
+                                                icon_asset: drag_icon,
                                             },
                                             move |dragged, _, _, cx| {
                                                 cx.new(|_| DragChip {
                                                     label: dragged.label.clone(),
+                                                    count: dragged.count,
+                                                    icon_asset: dragged.icon_asset.clone(),
                                                     bg: chip_bg,
                                                     fg,
+                                                    accent,
+                                                    accent_fg,
                                                 })
                                             },
                                         )
@@ -944,14 +967,29 @@ impl NautilusWindow {
                                             this.focus_handle.focus(window, cx);
                                             this.active_popover = None;
                                             if ev.click_count >= 2 {
+                                                this.pending_click_narrow = None;
                                                 this.open_entry_at(display_idx, window, cx);
+                                            } else if !ev.modifiers.control
+                                                && !ev.modifiers.shift
+                                                && this.tab().selected.len() > 1
+                                                && this.tab().selected.contains(&display_idx)
+                                            {
+                                                // Preserve multi-selection on press so drag moves all items;
+                                                // narrow selection only on plain release without dragging.
+                                                this.pending_click_narrow = Some(display_idx);
                                             } else {
+                                                this.pending_click_narrow = None;
                                                 this.select_display_index(
                                                     display_idx,
                                                     ev.modifiers.control,
                                                     ev.modifiers.shift,
                                                     cx,
                                                 );
+                                            }
+                                        }))
+                                        .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                            if this.pending_click_narrow.take() == Some(display_idx) {
+                                                this.select_display_index(display_idx, false, false, cx);
                                             }
                                         }))
                                         .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -1175,6 +1213,26 @@ impl NautilusWindow {
                 next_selected.insert(idx);
             }
         }
+        // Smooth edge auto-scroll when dragging marquee near top/bottom edge
+        let top_edge = bounds.origin.y + px(36.0);
+        let bottom_edge = bounds.origin.y + bounds.size.height - px(36.0);
+        let delta_y = if ds.current.y < top_edge {
+            -24.0f32
+        } else if ds.current.y > bottom_edge {
+            24.0f32
+        } else {
+            0.0f32
+        };
+        if delta_y != 0.0 {
+            let cur_offset = self.tab().scroll_handle.0.borrow().base_handle.offset();
+            let next_y = (f32::from(cur_offset.y) - delta_y).min(0.0);
+            self.tab()
+                .scroll_handle
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(gpui::point(cur_offset.x, px(next_y)));
+        }
         let tab = self.tab_mut();
         if tab.selected != next_selected {
             tab.selected = next_selected;
@@ -1186,6 +1244,7 @@ impl NautilusWindow {
         let fg = self.theme.window_fg;
         let muted = self.theme.muted_fg;
         let accent = self.theme.accent;
+        let accent_fg = self.theme.accent_fg;
         let sel_bg = rgba((fg << 8) | 0x1b);
         let hover_bg = rgba((fg << 8) | 0x0c);
         let drop_bg = rgba((accent << 8) | 0x26);
@@ -1342,6 +1401,17 @@ impl NautilusWindow {
                             } else {
                                 SharedString::from(entry.name.as_str())
                             };
+                            let drag_count = drag_paths.len();
+                            let drag_icon: Option<SharedString> = if entry.is_dir() {
+                                let kind = IconIndex::folder_kind_for(
+                                    entry,
+                                    parent_dir,
+                                    &this.user_dirs,
+                                );
+                                Some(SharedString::from(folder_asset_path(kind, folder_color).as_str()))
+                            } else {
+                                None
+                            };
                             let drop_target_dir = entry_path.clone();
 
                             out.push(
@@ -1365,12 +1435,18 @@ impl NautilusWindow {
                                         DraggedEntries {
                                             paths: drag_paths,
                                             label: drag_label,
+                                            count: drag_count,
+                                            icon_asset: drag_icon,
                                         },
                                         move |dragged, _, _, cx| {
                                             cx.new(|_| DragChip {
                                                 label: dragged.label.clone(),
+                                                count: dragged.count,
+                                                icon_asset: dragged.icon_asset.clone(),
                                                 bg: chip_bg,
                                                 fg,
+                                                accent,
+                                                accent_fg,
                                             })
                                         },
                                     )
@@ -1404,14 +1480,27 @@ impl NautilusWindow {
                                         this.focus_handle.focus(window, cx);
                                         this.active_popover = None;
                                         if ev.click_count >= 2 {
+                                            this.pending_click_narrow = None;
                                             this.open_entry_at(display_idx, window, cx);
+                                        } else if !ev.modifiers.control
+                                            && !ev.modifiers.shift
+                                            && this.tab().selected.len() > 1
+                                            && this.tab().selected.contains(&display_idx)
+                                        {
+                                            this.pending_click_narrow = Some(display_idx);
                                         } else {
+                                            this.pending_click_narrow = None;
                                             this.select_display_index(
                                                 display_idx,
                                                 ev.modifiers.control,
                                                 ev.modifiers.shift,
                                                 cx,
                                             );
+                                        }
+                                    }))
+                                    .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        if this.pending_click_narrow.take() == Some(display_idx) {
+                                            this.select_display_index(display_idx, false, false, cx);
                                         }
                                     }))
                                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {

@@ -10,7 +10,7 @@ pub mod watch;
 
 pub use archive::{
     ArchiveFormat, create_archive, create_archive_with_password, extract_archive,
-    list_archive_entries,
+    extract_archive_with_password, list_archive_entries,
 };
 pub use entry::{
     DirSnapshot, EntryFlags, FileEntry, MimeCategory, SortColumn, SortSpec, format_bytes, nat_cmp,
@@ -27,7 +27,7 @@ pub use git::{
 };
 pub use locker::{VAULT_FILE_NAME, is_folder_locked, lock_folder, unlock_folder};
 pub use ops::{
-    ConflictAction, ConflictPrompt, JobKind, JobProgress, UndoAction, UndoStack,
+    ConflictAction, ConflictPrompt, ConflictResponse, JobKind, JobProgress, UndoAction, UndoStack,
     compute_total_size, copy_or_move_items, create_folder, delete_permanently, rename_entry,
     trash_paths, unique_copy_path,
 };

@@ -114,7 +114,23 @@ impl PortalFileChooser {
         let accept_label =
             prop_str(&options, "accept_label").unwrap_or_else(|| "Save".to_string());
         let current_dir = prop_byte_path(&options, "current_folder");
-        self.dispatch_chooser(PortalChooserRequest {
+        let requested_names: Vec<PathBuf> = options
+            .get("files")
+            .and_then(|v| Vec::<Vec<u8>>::try_from(v.clone()).ok())
+            .map(|list| {
+                use std::os::unix::ffi::OsStringExt;
+                list.into_iter()
+                    .map(|b| {
+                        let trimmed = b.split(|&x| x == 0).next().unwrap_or(&b);
+                        PathBuf::from(std::ffi::OsString::from_vec(trimmed.to_vec()))
+                    })
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (resp_tx, resp_rx) = async_channel::bounded(1);
+        let req = PortalChooserRequest {
             kind: PortalChooserKind::SelectFolder,
             title: if title.is_empty() {
                 "Save Files".to_string()
@@ -125,9 +141,31 @@ impl PortalFileChooser {
             current_name: String::new(),
             accept_label,
             filters: Vec::new(),
-            response_tx: async_channel::bounded(1).0,
-        })
-        .await
+            response_tx: resp_tx,
+        };
+        if self.tx.send(req).await.is_err() {
+            return (2, HashMap::new());
+        }
+        match resp_rx.recv().await {
+            Ok(Some(dirs)) if !dirs.is_empty() => {
+                let target_dir = &dirs[0];
+                let paths: Vec<PathBuf> = if requested_names.is_empty() {
+                    dirs
+                } else {
+                    requested_names
+                        .into_iter()
+                        .filter_map(|n| n.file_name().map(|f| target_dir.join(f)))
+                        .collect()
+                };
+                let uris: Vec<String> = paths.iter().map(|p| encode_file_uri_bytes(p)).collect();
+                let mut res = HashMap::new();
+                if let Ok(ov) = Value::from(uris).try_to_owned() {
+                    res.insert("uris".to_string(), ov);
+                }
+                (0, res)
+            }
+            _ => (1, HashMap::new()),
+        }
     }
 }
 
@@ -144,8 +182,8 @@ impl PortalFileChooser {
         match resp_rx.recv().await {
             Ok(Some(paths)) if !paths.is_empty() => {
                 let uris: Vec<String> = paths
-                    .into_iter()
-                    .map(|p| encode_file_uri(&p.to_string_lossy()))
+                    .iter()
+                    .map(|p| encode_file_uri_bytes(p))
                     .collect();
                 let mut res = HashMap::new();
                 if let Ok(ov) = Value::from(uris).try_to_owned() {
@@ -171,18 +209,21 @@ pub async fn start_portal_file_chooser_service(
     Ok(conn)
 }
 
-fn encode_file_uri(path: &str) -> String {
+fn encode_file_uri_bytes(path: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
     let mut out = String::from("file://");
-    if path == "/" {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes == b"/" {
         out.push('/');
         return out;
     }
-    for seg in path.split('/') {
-        if seg.is_empty() {
-            continue;
+    for &b in bytes {
+        if b == b'/' || b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
         }
-        out.push('/');
-        out.push_str(&urlencoding::encode(seg));
     }
     out
 }
@@ -196,13 +237,13 @@ fn prop_str(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
 }
 
 fn prop_byte_path(map: &HashMap<String, OwnedValue>, key: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
     let bytes = Vec::<u8>::try_from(map.get(key)?.clone()).ok()?;
     let trimmed = bytes.split(|&b| b == 0).next().unwrap_or(&bytes);
-    let s = String::from_utf8_lossy(trimmed).into_owned();
-    if s.is_empty() {
+    if trimmed.is_empty() {
         None
     } else {
-        Some(PathBuf::from(s))
+        Some(PathBuf::from(std::ffi::OsString::from_vec(trimmed.to_vec())))
     }
 }
 

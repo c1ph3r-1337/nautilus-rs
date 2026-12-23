@@ -8,6 +8,7 @@
 | `Ctrl+L` | Edit Pathbar Location |
 | `Ctrl+T` / `Ctrl+W` | New Tab / Close Tab (or Cancel Chooser) |
 | `Ctrl+H` | Toggle Hidden Files |
+| `Ctrl+1` / `Ctrl+2` | List View / Grid View |
 | `F9` | Toggle Sidebar |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom Grid In / Out / Reset |
 | `F5` / `Ctrl+R` | Refresh Current Directory |

@@ -5,6 +5,7 @@ use chrono::Local;
 use compact_str::CompactString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -38,6 +39,115 @@ impl TrashDirs {
         fs::create_dir_all(&self.info)?;
         Ok(())
     }
+
+    pub fn is_home_default(&self) -> bool {
+        Self::home_default()
+            .map(|h| h.root == self.root)
+            .unwrap_or(false)
+    }
+
+    /// Resolve per-mount `.Trash-$UID` (or `.Trash/$UID`) per the FreeDesktop Trash spec,
+    /// falling back to `self` if the mount doesn't permit a local trash directory.
+    pub fn resolve_for_path(&self, path: &Path) -> TrashDirs {
+        let Some(src_dev) = fs::symlink_metadata(path).ok().map(|m| m.dev()) else {
+            return self.clone();
+        };
+        let home_dev = self
+            .root
+            .ancestors()
+            .find_map(|a| fs::metadata(a).ok().map(|m| m.dev()));
+        if home_dev == Some(src_dev) {
+            return self.clone();
+        }
+        let uid = rustix::process::getuid().as_raw();
+        if let Some(mount_root) = find_mount_root(path, src_dev) {
+            let shared_trash = mount_root.join(".Trash");
+            if let Ok(m) = fs::symlink_metadata(&shared_trash)
+                && m.is_dir()
+                && !m.file_type().is_symlink()
+                && (m.permissions().mode() & 0o1000) != 0
+            {
+                let candidate = TrashDirs::from_root(shared_trash.join(uid.to_string()));
+                if candidate.ensure().is_ok() {
+                    return candidate;
+                }
+            }
+            let user_trash = TrashDirs::from_root(mount_root.join(format!(".Trash-{uid}")));
+            if user_trash.ensure().is_ok() {
+                let _ = fs::set_permissions(&user_trash.root, fs::Permissions::from_mode(0o700));
+                return user_trash;
+            }
+        }
+        self.clone()
+    }
+
+    /// Returns this trash dir plus any accessible per-mount `.Trash-$UID` dirs when using home default.
+    pub fn all_accessible(&self) -> Vec<TrashDirs> {
+        let mut out = vec![self.clone()];
+        if !self.is_home_default() {
+            return out;
+        }
+        let uid = rustix::process::getuid().as_raw();
+        let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
+            return out;
+        };
+        for line in mounts.lines() {
+            let mut cols = line.split_whitespace();
+            let _dev = cols.next();
+            let Some(mp_raw) = cols.next() else { continue };
+            let mp = unescape_mount_path(mp_raw);
+            let mp_path = Path::new(&mp);
+            for cand in [
+                mp_path.join(format!(".Trash-{uid}")),
+                mp_path.join(".Trash").join(uid.to_string()),
+            ] {
+                if cand != self.root && cand.join("info").is_dir() && !out.iter().any(|t| t.root == cand) {
+                    out.push(TrashDirs::from_root(cand));
+                }
+            }
+        }
+        out
+    }
+}
+
+fn find_mount_root(path: &Path, target_dev: u64) -> Option<PathBuf> {
+    let mut cur = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()?.to_path_buf()
+    };
+    loop {
+        let Some(parent) = cur.parent() else {
+            return Some(cur);
+        };
+        if parent == cur {
+            return Some(cur);
+        }
+        let parent_dev = fs::metadata(parent).ok()?.dev();
+        if parent_dev != target_dev {
+            return Some(cur);
+        }
+        cur = parent.to_path_buf();
+    }
+}
+
+fn unescape_mount_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len()
+            && let Ok(oct) = std::str::from_utf8(&bytes[i + 1..i + 4])
+            && let Ok(val) = u8::from_str_radix(oct, 8)
+        {
+            out.push(val as char);
+            i += 4;
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -50,7 +160,8 @@ pub struct TrashMetadata {
 }
 
 pub fn move_to_trash(path: &Path, trash: &TrashDirs) -> Result<TrashMetadata> {
-    trash.ensure()?;
+    let target_trash = trash.resolve_for_path(path);
+    target_trash.ensure()?;
     let abs_path = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -81,10 +192,10 @@ pub fn move_to_trash(path: &Path, trash: &TrashDirs) -> Result<TrashMetadata> {
         } else {
             format!("{stem}.{attempt}")
         };
-        let info_candidate = trash.info.join(format!("{candidate_id}.trashinfo"));
-        let file_candidate = trash.files.join(&candidate_id);
+        let info_candidate = target_trash.info.join(format!("{candidate_id}.trashinfo"));
+        let file_candidate = target_trash.files.join(&candidate_id);
 
-        if !file_candidate.exists() {
+        if fs::symlink_metadata(&file_candidate).is_err() {
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -107,7 +218,7 @@ pub fn move_to_trash(path: &Path, trash: &TrashDirs) -> Result<TrashMetadata> {
     }
     drop(info_file);
 
-    let dest_file = trash.files.join(&trash_id);
+    let dest_file = target_trash.files.join(&trash_id);
     if let Err(err) = move_path_cross_fs(&abs_path, &dest_file) {
         let _ = fs::remove_file(&info_path);
         return Err(err);
@@ -123,13 +234,23 @@ pub fn move_to_trash(path: &Path, trash: &TrashDirs) -> Result<TrashMetadata> {
 }
 
 pub fn list_trash(trash: &TrashDirs) -> Result<Vec<(TrashMetadata, FileEntry)>> {
+    let mut items = Vec::new();
+    for dir in trash.all_accessible() {
+        list_single_trash(&dir, &mut items);
+    }
+    Ok(items)
+}
+
+fn list_single_trash(trash: &TrashDirs, items: &mut Vec<(TrashMetadata, FileEntry)>) {
     if !trash.info.exists() {
-        return Ok(Vec::new());
+        return;
     }
     let id = ProcessIdentity::current();
-    let mut items = Vec::new();
+    let Ok(rd) = fs::read_dir(&trash.info) else {
+        return;
+    };
 
-    for entry in fs::read_dir(&trash.info)? {
+    for entry in rd {
         let Ok(entry) = entry else { continue };
         let info_path = entry.path();
         if info_path.extension().and_then(|s| s.to_str()) != Some("trashinfo") {
@@ -143,7 +264,7 @@ pub fn list_trash(trash: &TrashDirs) -> Result<Vec<(TrashMetadata, FileEntry)>> 
             continue;
         };
         let file_path = trash.files.join(trash_id.as_str());
-        if !file_path.exists() && fs::symlink_metadata(&file_path).is_err() {
+        if fs::symlink_metadata(&file_path).is_err() {
             continue;
         }
         let Ok(content) = fs::read_to_string(&info_path) else {
@@ -216,13 +337,21 @@ pub fn list_trash(trash: &TrashDirs) -> Result<Vec<(TrashMetadata, FileEntry)>> 
             fe,
         ));
     }
+}
 
-    Ok(items)
+fn find_trash_owning(trash_id: &str, trash: &TrashDirs) -> Option<TrashDirs> {
+    for dir in trash.all_accessible() {
+        if dir.info.join(format!("{trash_id}.trashinfo")).is_file() {
+            return Some(dir);
+        }
+    }
+    None
 }
 
 pub fn restore_from_trash(trash_id: &str, trash: &TrashDirs) -> Result<PathBuf> {
-    let info_path = trash.info.join(format!("{trash_id}.trashinfo"));
-    let src_path = trash.files.join(trash_id);
+    let owner = find_trash_owning(trash_id, trash).unwrap_or_else(|| trash.clone());
+    let info_path = owner.info.join(format!("{trash_id}.trashinfo"));
+    let src_path = owner.files.join(trash_id);
     let content = fs::read_to_string(&info_path)
         .with_context(|| format!("Missing trashinfo for {trash_id}"))?;
     let (original_path, _) = parse_trashinfo(&content).context("Malformed .trashinfo")?;
@@ -231,7 +360,7 @@ pub fn restore_from_trash(trash_id: &str, trash: &TrashDirs) -> Result<PathBuf> 
         fs::create_dir_all(parent)?;
     }
 
-    let dest = if original_path.exists() {
+    let dest = if fs::symlink_metadata(&original_path).is_ok() {
         crate::ops::unique_copy_path(&original_path)
     } else {
         original_path
@@ -243,8 +372,9 @@ pub fn restore_from_trash(trash_id: &str, trash: &TrashDirs) -> Result<PathBuf> 
 }
 
 pub fn delete_from_trash(trash_id: &str, trash: &TrashDirs) -> Result<()> {
-    let info_path = trash.info.join(format!("{trash_id}.trashinfo"));
-    let file_path = trash.files.join(trash_id);
+    let owner = find_trash_owning(trash_id, trash).unwrap_or_else(|| trash.clone());
+    let info_path = owner.info.join(format!("{trash_id}.trashinfo"));
+    let file_path = owner.files.join(trash_id);
     if let Ok(meta) = fs::symlink_metadata(&file_path) {
         if meta.is_dir() {
             fs::remove_dir_all(&file_path)?;
@@ -266,22 +396,37 @@ pub fn empty_trash(trash: &TrashDirs) -> Result<()> {
 }
 
 fn encode_trash_path(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    let mut out = String::with_capacity(s.len());
-    for seg in s.split('/') {
-        if !out.is_empty() || s.starts_with('/') {
-            if out.is_empty() && seg.is_empty() {
-                continue;
-            }
-            out.push('/');
+    let bytes = path.as_os_str().as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b == b'/' || b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
         }
-        out.push_str(&urlencoding::encode(seg));
     }
-    if out.is_empty() {
-        "/".to_string()
-    } else {
-        out
+    if out.is_empty() { "/".to_string() } else { out }
+}
+
+fn decode_percent_bytes(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
     }
+    out
 }
 
 fn parse_trashinfo(content: &str) -> Option<(PathBuf, CompactString)> {
@@ -289,8 +434,9 @@ fn parse_trashinfo(content: &str) -> Option<(PathBuf, CompactString)> {
     let mut date = None;
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("Path=") {
-            let decoded = urlencoding::decode(rest.trim()).ok()?;
-            path = Some(PathBuf::from(decoded.into_owned()));
+            use std::os::unix::ffi::OsStringExt;
+            let decoded = decode_percent_bytes(rest.trim());
+            path = Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)));
         } else if let Some(rest) = line.strip_prefix("DeletionDate=") {
             date = Some(CompactString::from(rest.trim()));
         }

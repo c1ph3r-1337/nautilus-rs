@@ -33,8 +33,20 @@ impl DesktopRegistry {
         if let Some(data_home) = xdg_data_home() {
             dirs.push(data_home.join("applications"));
         }
-        dirs.push(PathBuf::from("/usr/local/share/applications"));
-        dirs.push(PathBuf::from("/usr/share/applications"));
+        if let Some(xdg_data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+            for base in std::env::split_paths(&xdg_data_dirs) {
+                let apps = base.join("applications");
+                if !dirs.contains(&apps) {
+                    dirs.push(apps);
+                }
+            }
+        }
+        for fallback in ["/usr/local/share/applications", "/usr/share/applications"] {
+            let p = PathBuf::from(fallback);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
 
         for dir in dirs {
             let Ok(rd) = fs::read_dir(&dir) else {
@@ -237,14 +249,52 @@ pub fn launch_with_app(app: &DesktopApp, paths: &[PathBuf]) -> Result<()> {
         anyhow::bail!("Empty Exec command");
     };
 
-    let mut cmd = Command::new(bin);
-    cmd.args(rest)
-        .stdin(Stdio::null())
+    let mut cmd = if app.terminal {
+        let term = find_terminal_command()
+            .ok_or_else(|| anyhow::anyhow!("No supported terminal emulator found in PATH"))?;
+        let mut c = Command::new(&term[0]);
+        c.args(&term[1..]);
+        c.arg("-e").arg(bin).args(rest);
+        c
+    } else {
+        let mut c = Command::new(bin);
+        c.args(rest);
+        c
+    };
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
     cmd.spawn()?;
     Ok(())
+}
+
+fn find_terminal_command() -> Option<Vec<String>> {
+    let mut candidates: Vec<Vec<String>> = Vec::new();
+    if let Ok(env_term) = std::env::var("TERMINAL")
+        && !env_term.trim().is_empty()
+    {
+        let parts = split_exec_tokens(&env_term);
+        if !parts.is_empty() {
+            candidates.push(parts);
+        }
+    }
+    for term in [
+        "kitty",
+        "alacritty",
+        "ghostty",
+        "foot",
+        "wezterm",
+        "gnome-terminal",
+        "konsole",
+        "xfce4-terminal",
+        "xterm",
+    ] {
+        candidates.push(vec![term.to_string()]);
+    }
+    candidates
+        .into_iter()
+        .find(|parts| find_in_path(&parts[0]))
 }
 
 pub fn open_default(path: &Path) -> Result<()> {
@@ -267,51 +317,39 @@ pub fn open_in_terminal(target: &Path) -> Result<()> {
         target.parent().unwrap_or_else(|| Path::new("/"))
     };
 
-    let mut candidates: Vec<String> = Vec::new();
-    if let Ok(env_term) = std::env::var("TERMINAL")
-        && !env_term.trim().is_empty()
-    {
-        candidates.push(env_term);
-    }
-    for term in [
-        "kitty",
-        "alacritty",
-        "ghostty",
-        "foot",
-        "wezterm",
-        "gnome-terminal",
-        "konsole",
-        "xfce4-terminal",
-        "xterm",
-    ] {
-        candidates.push(term.to_string());
-    }
-
-    for term in candidates {
-        if find_in_path(&term) {
-            let mut cmd = Command::new(&term);
-            if term == "wezterm" {
-                cmd.args(["start", "--cwd"]).arg(dir);
-            } else {
-                cmd.current_dir(dir);
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0);
-            if cmd.spawn().is_ok() {
-                return Ok(());
-            }
+    if let Some(parts) = find_terminal_command() {
+        let mut cmd = Command::new(&parts[0]);
+        cmd.args(&parts[1..]);
+        if parts[0].ends_with("wezterm") {
+            cmd.args(["start", "--cwd"]).arg(dir);
+        } else {
+            cmd.current_dir(dir);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        if cmd.spawn().is_ok() {
+            return Ok(());
         }
     }
     anyhow::bail!("No supported terminal emulator found in PATH")
 }
 
 fn find_in_path(bin: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let is_exec = |p: &Path| {
+        fs::metadata(p)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    };
+    if bin.contains('/') {
+        return is_exec(Path::new(bin));
+    }
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+    std::env::split_paths(&path_var).any(|dir| is_exec(&dir.join(bin)))
 }
 
 fn split_exec_tokens(exec: &str) -> Vec<String> {

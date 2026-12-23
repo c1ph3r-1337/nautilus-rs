@@ -147,32 +147,50 @@ pub fn save_gtk_bookmarks(bookmarks: &[Bookmark]) -> Result<()> {
     };
     let dir = cfg.join("gtk-3.0");
     fs::create_dir_all(&dir)?;
+    let target = dir.join("bookmarks");
+    // Preserve non-file:// bookmarks (e.g. sftp://, smb://) instead of silently dropping them
+    let preserved_remote: Vec<String> = fs::read_to_string(&target)
+        .map(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("file://"))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut out = String::new();
     for b in bookmarks {
-        let s = b.path.to_string_lossy();
-        let encoded = encode_file_uri(&s);
+        let encoded = encode_file_uri_path(&b.path);
         if b.label.is_empty() {
             out.push_str(&format!("{encoded}\n"));
         } else {
             out.push_str(&format!("{encoded} {}\n", b.label));
         }
     }
-    fs::write(dir.join("bookmarks"), out)?;
+    for line in preserved_remote {
+        out.push_str(&format!("{line}\n"));
+    }
+    let tmp = dir.join("bookmarks.tmp");
+    fs::write(&tmp, out)?;
+    fs::rename(&tmp, &target)?;
     Ok(())
 }
 
-fn encode_file_uri(path: &str) -> String {
+fn encode_file_uri_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
     let mut out = String::from("file://");
-    if path == "/" {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes == b"/" {
         out.push('/');
         return out;
     }
-    for seg in path.split('/') {
-        if seg.is_empty() {
-            continue;
+    for &b in bytes {
+        if b == b'/' || b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
         }
-        out.push('/');
-        out.push_str(&urlencoding::encode(seg));
     }
     out
 }
@@ -229,7 +247,7 @@ pub fn load_recent_entries(limit: usize) -> Vec<FileEntry> {
         if entries.len() >= limit {
             break;
         }
-        if !seen.insert(path.clone()) || !path.exists() {
+        if !seen.insert(path.clone()) || fs::symlink_metadata(&path).is_err() {
             continue;
         }
         if let Some(mut entry) = build_entry_from_path(&path, id) {

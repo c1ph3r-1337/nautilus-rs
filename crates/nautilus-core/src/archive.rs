@@ -57,12 +57,21 @@ pub fn extract_archive(
     dest_parent: &Path,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
+    extract_archive_with_password(archive_path, dest_parent, None, cancel)
+}
+
+pub fn extract_archive_with_password(
+    archive_path: &Path,
+    dest_parent: &Path,
+    password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
     let fmt = ArchiveFormat::detect(archive_path)
         .with_context(|| format!("Unsupported archive format: {:?}", archive_path))?;
 
     let folder_name = ArchiveFormat::strip_extension(archive_path);
     let mut dest_dir = dest_parent.join(&folder_name);
-    if dest_dir.exists() {
+    if fs::symlink_metadata(&dest_dir).is_ok() {
         dest_dir = crate::ops::unique_copy_path(&dest_dir);
     }
     fs::create_dir_all(&dest_dir)?;
@@ -71,20 +80,16 @@ pub fn extract_archive(
     let reader = BufReader::new(file);
 
     let res = match fmt {
-        ArchiveFormat::Zip => extract_zip(reader, &dest_dir, cancel),
+        ArchiveFormat::Zip => extract_zip(reader, &dest_dir, password, cancel),
         ArchiveFormat::Tar => extract_tar(reader, &dest_dir, cancel),
         ArchiveFormat::TarGz => extract_tar(GzDecoder::new(reader), &dest_dir, cancel),
         ArchiveFormat::TarZst => {
             let dec = StreamingDecoder::new(reader).map_err(|e| anyhow::anyhow!("{e:?}"))?;
             extract_tar(dec, &dest_dir, cancel)
         }
-        ArchiveFormat::TarXz => {
-            let mut decompressed = Vec::new();
-            let mut buf_reader = reader;
-            lzma_rs::xz_decompress(&mut buf_reader, &mut decompressed)
-                .map_err(|e| anyhow::anyhow!("XZ decompress failed: {e}"))?;
-            extract_tar(std::io::Cursor::new(decompressed), &dest_dir, cancel)
-        }
+        ArchiveFormat::TarXz => with_xz_stream(reader, |xz_reader| {
+            extract_tar(xz_reader, &dest_dir, cancel)
+        }),
     };
 
     if res.is_err() {
@@ -164,18 +169,95 @@ pub fn list_archive_entries(archive_path: &Path, limit: usize) -> Result<Vec<(St
             }
         }
         ArchiveFormat::TarXz => {
-            let mut decompressed = Vec::new();
-            let mut buf_reader = reader;
-            lzma_rs::xz_decompress(&mut buf_reader, &mut decompressed)
-                .map_err(|e| anyhow::anyhow!("XZ decompress failed: {e}"))?;
-            let mut arch = Archive::new(std::io::Cursor::new(decompressed));
-            for entry in arch.entries()?.take(limit) {
-                let entry = entry?;
-                out.push((entry.path()?.to_string_lossy().into_owned(), entry.size()));
-            }
+            with_xz_stream(reader, |xz_reader| {
+                let mut arch = Archive::new(xz_reader);
+                for entry in arch.entries()?.take(limit) {
+                    let entry = entry?;
+                    out.push((entry.path()?.to_string_lossy().into_owned(), entry.size()));
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(out)
+}
+
+fn with_xz_stream<R, T, F>(mut reader: R, f: F) -> Result<T>
+where
+    R: Read + Send + 'static,
+    F: FnOnce(ChannelReader) -> Result<T>,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(8);
+    let handle = std::thread::spawn(move || {
+        struct ChannelWriter {
+            tx: std::sync::mpsc::SyncSender<Result<Vec<u8>, String>>,
+            buf: Vec<u8>,
+        }
+        impl Write for ChannelWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                if self.buf.len() >= 64 * 1024 {
+                    let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(64 * 1024));
+                    if self.tx.send(Ok(chunk)).is_err() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "XZ consumer dropped",
+                        ));
+                    }
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if !self.buf.is_empty() {
+                    let chunk = std::mem::take(&mut self.buf);
+                    let _ = self.tx.send(Ok(chunk));
+                }
+                Ok(())
+            }
+        }
+        let mut writer = ChannelWriter {
+            tx: tx.clone(),
+            buf: Vec::with_capacity(64 * 1024),
+        };
+        let mut buf_reader = BufReader::new(&mut reader);
+        let res = lzma_rs::xz_decompress(&mut buf_reader, &mut writer);
+        let _ = writer.flush();
+        if let Err(e) = res {
+            let _ = tx.send(Err(format!("XZ decompress failed: {e}")));
+        }
+    });
+
+    let out = f(ChannelReader {
+        rx,
+        cur: std::io::Cursor::new(Vec::new()),
+    });
+    let _ = handle.join();
+    out
+}
+
+struct ChannelReader {
+    rx: std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    cur: std::io::Cursor<Vec<u8>>,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.cur.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            match self.rx.recv() {
+                Ok(Ok(chunk)) => {
+                    self.cur = std::io::Cursor::new(chunk);
+                }
+                Ok(Err(msg)) => {
+                    return Err(std::io::Error::other(msg));
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+    }
 }
 
 fn safe_join(base: &Path, rel: &Path) -> Option<PathBuf> {
@@ -190,9 +272,39 @@ fn safe_join(base: &Path, rel: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+fn is_link_target_safe(dest_dir: &Path, link_location: &Path, target: &Path) -> bool {
+    if target.is_absolute() {
+        return false;
+    }
+    let parent = link_location.parent().unwrap_or(dest_dir);
+    let mut depth: isize = 0;
+    if let Ok(rel_parent) = parent.strip_prefix(dest_dir) {
+        for c in rel_parent.components() {
+            if matches!(c, Component::Normal(_)) {
+                depth += 1;
+            }
+        }
+    }
+    for c in target.components() {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
 fn extract_zip<R: Read + std::io::Seek>(
     reader: R,
     dest_dir: &Path,
+    password: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<()> {
     let mut zip = ZipArchive::new(reader)?;
@@ -200,11 +312,30 @@ fn extract_zip<R: Read + std::io::Seek>(
         if cancel.load(Ordering::Relaxed) {
             anyhow::bail!("Extraction cancelled");
         }
-        let mut entry = zip.by_index(i)?;
+        let mut entry = match password.filter(|p| !p.is_empty()) {
+            Some(pw) => zip.by_index_decrypt(i, pw.as_bytes())?,
+            None => zip.by_index(i)?,
+        };
         let Some(rel) = entry.enclosed_name() else {
             continue;
         };
         let out_path = dest_dir.join(rel);
+        let unix_mode = entry.unix_mode();
+        if entry.is_symlink() {
+            let mut target_str = String::new();
+            entry.read_to_string(&mut target_str)?;
+            let target = Path::new(target_str.trim_end_matches('\0'));
+            if is_link_target_safe(dest_dir, &out_path, target) {
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if fs::symlink_metadata(&out_path).is_ok() {
+                    let _ = fs::remove_file(&out_path);
+                }
+                std::os::unix::fs::symlink(target, &out_path)?;
+            }
+            continue;
+        }
         if entry.is_dir() {
             fs::create_dir_all(&out_path)?;
         } else {
@@ -213,6 +344,10 @@ fn extract_zip<R: Read + std::io::Seek>(
             }
             let mut out = File::create(&out_path)?;
             std::io::copy(&mut entry, &mut out)?;
+        }
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777));
         }
     }
     Ok(())
@@ -229,7 +364,16 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, cancel: &AtomicBool) -> Resu
         let Some(out_path) = safe_join(dest_dir, &rel) else {
             continue;
         };
-        if entry.header().entry_type().is_dir() {
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            let Some(link_target) = entry.link_name()? else {
+                continue;
+            };
+            if !is_link_target_safe(dest_dir, &out_path, link_target.as_ref()) {
+                continue;
+            }
+        }
+        if entry_type.is_dir() {
             fs::create_dir_all(&out_path)?;
         } else {
             if let Some(parent) = out_path.parent() {
@@ -277,8 +421,17 @@ fn append_zip_recursive<'a, W: Write + std::io::Seek>(
         anyhow::bail!("Compression cancelled");
     }
     let meta = fs::symlink_metadata(src)?;
-    if meta.is_dir() {
-        zip.add_directory(rel.to_string_lossy(), opts)?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src)?;
+        zip.add_symlink(
+            rel.to_string_lossy(),
+            target.to_string_lossy(),
+            opts,
+        )?;
+    } else if meta.is_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_opts = opts.unix_permissions(meta.permissions().mode() & 0o777);
+        zip.add_directory(rel.to_string_lossy(), dir_opts)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             append_zip_recursive(
@@ -290,7 +443,9 @@ fn append_zip_recursive<'a, W: Write + std::io::Seek>(
             )?;
         }
     } else if meta.is_file() {
-        zip.start_file(rel.to_string_lossy(), opts)?;
+        use std::os::unix::fs::PermissionsExt;
+        let file_opts = opts.unix_permissions(meta.permissions().mode() & 0o777);
+        zip.start_file(rel.to_string_lossy(), file_opts)?;
         let mut f = File::open(src)?;
         std::io::copy(&mut f, zip)?;
     }
@@ -299,12 +454,14 @@ fn append_zip_recursive<'a, W: Write + std::io::Seek>(
 
 fn create_tar<W: Write>(sources: &[PathBuf], writer: W, cancel: &AtomicBool) -> Result<()> {
     let mut builder = Builder::new(writer);
+    builder.follow_symlinks(false);
     for src in sources {
         if cancel.load(Ordering::Relaxed) {
             anyhow::bail!("Compression cancelled");
         }
         let name = src.file_name().context("Source has no filename")?;
-        if src.is_dir() {
+        let meta = fs::symlink_metadata(src)?;
+        if meta.is_dir() {
             builder.append_dir_all(name, src)?;
         } else {
             builder.append_path_with_name(src, name)?;
@@ -342,5 +499,31 @@ mod tests {
             fs::read_to_string(tgz_out.join("payload/hello.txt")).unwrap(),
             "pure rust archive"
         );
+    }
+
+    #[test]
+    fn encrypted_zip_extract_and_tar_symlink_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("enc_src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("secret.txt"), "aes256 zip").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let zip_path = tmp.path().join("enc.zip");
+        create_archive_with_password(
+            &[src_dir],
+            &zip_path,
+            ArchiveFormat::Zip,
+            Some("pw123"),
+            &cancel,
+        )
+        .unwrap();
+        assert!(extract_archive_with_password(&zip_path, tmp.path(), Some("wrong"), &cancel).is_err());
+        let out = extract_archive_with_password(&zip_path, tmp.path(), Some("pw123"), &cancel).unwrap();
+        assert_eq!(fs::read_to_string(out.join("enc_src/secret.txt")).unwrap(), "aes256 zip");
+
+        assert!(!is_link_target_safe(tmp.path(), &tmp.path().join("a/link"), Path::new("/etc/passwd")));
+        assert!(!is_link_target_safe(tmp.path(), &tmp.path().join("a/link"), Path::new("../../escape")));
+        assert!(is_link_target_safe(tmp.path(), &tmp.path().join("a/link"), Path::new("../ok.txt")));
     }
 }

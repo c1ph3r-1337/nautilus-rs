@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictAction {
@@ -13,6 +14,12 @@ pub enum ConflictAction {
     Skip,
     RenameAuto,
     Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConflictResponse {
+    pub action: ConflictAction,
+    pub apply_to_all: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +116,10 @@ impl UndoStack {
         let prefix = if is_redo { "Redid" } else { "Undid" };
         match action {
             UndoAction::Rename { from, to } => {
+                anyhow::ensure!(
+                    fs::symlink_metadata(&from).is_err(),
+                    "Cannot undo rename: destination already exists"
+                );
                 fs::rename(&to, &from)?;
                 Ok((
                     UndoAction::Rename { from: to, to: from },
@@ -294,13 +305,15 @@ pub fn copy_or_move_items<F, C>(
 ) -> Result<Vec<(PathBuf, PathBuf)>>
 where
     F: FnMut(usize, usize, u64, u64, &str),
-    C: FnMut(ConflictPrompt) -> ConflictAction,
+    C: FnMut(ConflictPrompt) -> ConflictResponse,
 {
     let (bytes_total, items_total) = compute_total_size(sources, cancel);
     let mut bytes_done = 0u64;
     let mut items_done = 0usize;
     let mut moved_pairs = Vec::new();
     let mut global_action: Option<ConflictAction> = None;
+    let mut last_progress = Instant::now() - Duration::from_secs(1);
+    let dst_dir_canon = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
 
     for src in sources {
         if cancel.load(Ordering::Relaxed) {
@@ -309,6 +322,13 @@ where
         let Some(name) = src.file_name() else {
             continue;
         };
+        let src_meta = fs::symlink_metadata(src).ok();
+        let src_is_dir = src_meta.as_ref().is_some_and(|m| m.is_dir());
+        let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.clone());
+        if src_is_dir && dst_dir_canon.starts_with(&src_canon) {
+            anyhow::bail!("Cannot copy or move a folder into itself or a subfolder");
+        }
+
         let mut dst = dest_dir.join(name);
 
         if dst == *src {
@@ -316,30 +336,37 @@ where
                 continue;
             }
             dst = unique_copy_path(&dst);
-        } else if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
+        } else if fs::symlink_metadata(&dst).is_ok() {
             let action = if let Some(cached) = global_action {
                 cached
             } else {
-                let src_size = fs::symlink_metadata(src).map(|m| m.len()).unwrap_or(0);
+                let src_size = src_meta.as_ref().map(|m| m.len()).unwrap_or(0);
                 let dst_size = fs::symlink_metadata(&dst).map(|m| m.len()).unwrap_or(0);
-                let chosen = on_conflict(ConflictPrompt {
+                let resp = on_conflict(ConflictPrompt {
                     source: src.clone(),
                     destination: dst.clone(),
                     src_size,
                     dst_size,
                 });
-                if matches!(chosen, ConflictAction::Cancel) {
+                if matches!(resp.action, ConflictAction::Cancel) {
                     anyhow::bail!("Operation cancelled");
                 }
-                if chosen != ConflictAction::RenameAuto {
-                    global_action = Some(chosen);
+                if resp.apply_to_all {
+                    global_action = Some(resp.action);
                 }
-                chosen
+                resp.action
             };
 
             match action {
                 ConflictAction::Skip => {
                     items_done += 1;
+                    on_progress(
+                        items_done,
+                        items_total,
+                        bytes_done,
+                        bytes_total,
+                        &name.to_string_lossy(),
+                    );
                     continue;
                 }
                 ConflictAction::RenameAuto => {
@@ -351,7 +378,7 @@ where
         }
 
         if is_move
-            && !dst.exists()
+            && fs::symlink_metadata(&dst).is_err()
             && fs::rename(src, &dst).is_ok()
         {
             items_done += 1;
@@ -363,6 +390,7 @@ where
                 bytes_total,
                 &name.to_string_lossy(),
             );
+            last_progress = Instant::now();
             continue;
         }
 
@@ -374,6 +402,7 @@ where
             items_total,
             &mut bytes_done,
             bytes_total,
+            &mut last_progress,
             &mut on_progress,
         )?;
 
@@ -395,6 +424,7 @@ fn copy_node<F>(
     items_total: usize,
     bytes_done: &mut u64,
     bytes_total: u64,
+    last_progress: &mut Instant,
     on_progress: &mut F,
 ) -> Result<()>
 where
@@ -410,20 +440,24 @@ where
         .unwrap_or_default();
 
     if meta.file_type().is_symlink() {
-        if dst.exists() || fs::symlink_metadata(dst).is_ok() {
+        if fs::symlink_metadata(dst).is_ok() {
             let _ = fs::remove_file(dst);
         }
         let target = fs::read_link(src)?;
         std::os::unix::fs::symlink(target, dst)?;
         *items_done += 1;
         on_progress(*items_done, items_total, *bytes_done, bytes_total, &label);
+        *last_progress = Instant::now();
         return Ok(());
     }
 
     if meta.is_dir() {
         fs::create_dir_all(dst)?;
         *items_done += 1;
-        on_progress(*items_done, items_total, *bytes_done, bytes_total, &label);
+        if last_progress.elapsed() >= Duration::from_millis(33) {
+            on_progress(*items_done, items_total, *bytes_done, bytes_total, &label);
+            *last_progress = Instant::now();
+        }
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             copy_node(
@@ -434,11 +468,16 @@ where
                 items_total,
                 bytes_done,
                 bytes_total,
+                last_progress,
                 on_progress,
             )?;
         }
         let _ = fs::set_permissions(dst, meta.permissions());
     } else {
+        // Avoid following an existing symlink at `dst` on Overwrite
+        if fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = fs::remove_file(dst);
+        }
         let mut reader = fs::File::open(src)?;
         let mut writer = fs::File::create(dst)?;
         let mut buf = [0u8; 64 * 1024];
@@ -453,11 +492,15 @@ where
             }
             writer.write_all(&buf[..n])?;
             *bytes_done = bytes_done.saturating_add(n as u64);
-            on_progress(*items_done, items_total, *bytes_done, bytes_total, &label);
+            if last_progress.elapsed() >= Duration::from_millis(33) {
+                on_progress(*items_done, items_total, *bytes_done, bytes_total, &label);
+                *last_progress = Instant::now();
+            }
         }
         let _ = fs::set_permissions(dst, meta.permissions());
         *items_done += 1;
         on_progress(*items_done, items_total, *bytes_done, bytes_total, &label);
+        *last_progress = Instant::now();
     }
     Ok(())
 }
@@ -485,7 +528,10 @@ mod tests {
             false,
             &cancel,
             |_, _, _, _, _| {},
-            |_| ConflictAction::RenameAuto,
+            |_| ConflictResponse {
+                action: ConflictAction::RenameAuto,
+                apply_to_all: false,
+            },
         )
         .unwrap();
 
@@ -513,7 +559,10 @@ mod tests {
             false,
             &cancel,
             |_, _, _, _, _| {},
-            |_| ConflictAction::Overwrite,
+            |_| ConflictResponse {
+                action: ConflictAction::Overwrite,
+                apply_to_all: false,
+            },
         )
         .unwrap();
         assert_eq!(copied.len(), 1);
@@ -535,7 +584,10 @@ mod tests {
             true,
             &cancel,
             |_, _, _, _, _| {},
-            |_| ConflictAction::RenameAuto,
+            |_| ConflictResponse {
+                action: ConflictAction::RenameAuto,
+                apply_to_all: false,
+            },
         )
         .unwrap();
         assert!(!file_a.exists());
@@ -544,5 +596,95 @@ mod tests {
         assert!(file_a.exists());
         assert!(stack.redo(&trash).unwrap().is_some());
         assert!(!file_a.exists());
+    }
+
+    #[test]
+    fn rejects_ancestor_drop_and_respects_apply_to_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let child = parent.join("child");
+        fs::create_dir_all(&child).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let err = copy_or_move_items(
+            std::slice::from_ref(&parent),
+            &child,
+            false,
+            &cancel,
+            |_, _, _, _, _| {},
+            |_| ConflictResponse {
+                action: ConflictAction::Overwrite,
+                apply_to_all: false,
+            },
+        );
+        assert!(err.is_err());
+
+        let src = tmp.path().join("s");
+        let dst = tmp.path().join("d");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        let a = src.join("a.txt");
+        let b = src.join("b.txt");
+        fs::write(&a, "new-a").unwrap();
+        fs::write(&b, "new-b").unwrap();
+        fs::write(dst.join("a.txt"), "old-a").unwrap();
+        fs::write(dst.join("b.txt"), "old-b").unwrap();
+
+        let mut prompts = 0usize;
+        copy_or_move_items(
+            &[a, b],
+            &dst,
+            false,
+            &cancel,
+            |_, _, _, _, _| {},
+            |_| {
+                prompts += 1;
+                ConflictResponse {
+                    action: ConflictAction::Skip,
+                    apply_to_all: false,
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(prompts, 2);
+    }
+
+    #[test]
+    fn undo_rename_refuses_overwrite_and_copy_unlinks_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trash = TrashDirs::from_root(tmp.path().join("Trash"));
+        let from = tmp.path().join("orig.txt");
+        let to = tmp.path().join("renamed.txt");
+        fs::write(&from, "new occupier").unwrap();
+        fs::write(&to, "moved").unwrap();
+
+        let mut stack = UndoStack::default();
+        stack.push(UndoAction::Rename { from: from.clone(), to });
+        assert!(stack.undo(&trash).is_err());
+        assert_eq!(fs::read_to_string(&from).unwrap(), "new occupier");
+
+        let target = tmp.path().join("target.txt");
+        fs::write(&target, "untouched").unwrap();
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(&dst).unwrap();
+        let dst_link = dst.join("item.txt");
+        std::os::unix::fs::symlink(&target, &dst_link).unwrap();
+        let src_item = tmp.path().join("item.txt");
+        fs::write(&src_item, "replacement").unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        copy_or_move_items(
+            &[src_item],
+            &dst,
+            false,
+            &cancel,
+            |_, _, _, _, _| {},
+            |_| ConflictResponse {
+                action: ConflictAction::Overwrite,
+                apply_to_all: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+        assert_eq!(fs::read_to_string(&dst_link).unwrap(), "replacement");
     }
 }

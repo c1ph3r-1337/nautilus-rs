@@ -168,18 +168,19 @@ fn list_volumes_proc_mounts() -> Vec<VolumeInfo> {
     for line in mounts.lines() {
         let mut cols = line.split_whitespace();
         let Some(dev) = cols.next() else { continue };
-        let Some(mp) = cols.next() else { continue };
-        if !dev.starts_with("/dev/") || matches!(mp, "/" | "/boot" | "/boot/efi" | "/home") {
+        let Some(mp_raw) = cols.next() else { continue };
+        let mp = unescape_mount_path(mp_raw);
+        if !dev.starts_with("/dev/") || matches!(mp.as_str(), "/" | "/boot" | "/boot/efi" | "/home") {
             continue;
         }
-        let path = Path::new(mp);
+        let path = Path::new(&mp);
         let size_bytes = rustix::fs::statvfs(path)
             .map(|st| st.f_blocks.saturating_mul(st.f_frsize))
             .unwrap_or(0);
         let label = path
             .file_name()
             .map(|n| CompactString::from(n.to_string_lossy().as_ref()))
-            .unwrap_or_else(|| CompactString::from(mp));
+            .unwrap_or_else(|| CompactString::from(mp.as_str()));
         out.push(VolumeInfo {
             object_path: CompactString::default(),
             drive_path: None,
@@ -191,6 +192,26 @@ fn list_volumes_proc_mounts() -> Vec<VolumeInfo> {
             is_ejectable: false,
             is_internal: true,
         });
+    }
+    out
+}
+
+fn unescape_mount_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && let Ok(oct) = std::str::from_utf8(&bytes[i + 1..i + 4])
+            && let Ok(val) = u8::from_str_radix(oct, 8)
+        {
+            out.push(val as char);
+            i += 4;
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
     }
     out
 }
@@ -265,12 +286,30 @@ impl FileManager1Service {
 }
 
 fn decode_uris(uris: &[String]) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
     uris.iter()
-        .filter_map(|u| {
-            let p = u.strip_prefix("file://").unwrap_or(u.as_str());
-            urlencoding::decode(p)
-                .ok()
-                .map(|s| PathBuf::from(s.into_owned()))
+        .map(|u| {
+            let stripped = u
+                .strip_prefix("file://localhost")
+                .or_else(|| u.strip_prefix("file://"))
+                .unwrap_or(u.as_str());
+            let bytes = stripped.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%'
+                    && i + 2 < bytes.len()
+                    && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    && let Ok(val) = u8::from_str_radix(hex, 16)
+                {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            PathBuf::from(std::ffi::OsString::from_vec(out))
         })
         .collect()
 }
@@ -282,6 +321,8 @@ pub async fn start_file_manager1_service(
     conn.object_server()
         .at("/org/freedesktop/FileManager1", FileManager1Service { tx })
         .await?;
-    let _ = conn.request_name("org.freedesktop.FileManager1").await;
+    if let Err(err) = conn.request_name("org.freedesktop.FileManager1").await {
+        log::warn!("Could not claim org.freedesktop.FileManager1: {err}");
+    }
     Ok(conn)
 }
