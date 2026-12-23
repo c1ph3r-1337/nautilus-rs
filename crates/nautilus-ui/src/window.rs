@@ -369,11 +369,12 @@ impl NautilusWindow {
         let watch_rx = self.watch_rx.clone();
         cx.spawn(async move |this, cx| {
             while let Ok(WatchEvent::DirChanged(changed_dir)) = watch_rx.recv().await {
-                smol::Timer::after(std::time::Duration::from_millis(60)).await;
+                smol::Timer::after(std::time::Duration::from_millis(150)).await;
                 while watch_rx.try_recv().is_ok() {}
                 let Ok(keep_going) = this.update(cx, |win, cx| {
                     if let Some(tab) = win.tabs.get(win.active_tab)
                         && tab.location.as_path() == Some(&changed_dir)
+                        && !tab.is_loading
                     {
                         win.load_active_tab(cx);
                     }
@@ -565,10 +566,17 @@ impl NautilusWindow {
             let (batch_tx, batch_rx) = async_channel::unbounded::<ScanProgress>();
             let cancel_bg = cancel.clone();
             let dir_bg = dir.clone();
-
-            self.tabs[tab_idx].snapshot = DirSnapshot::empty(dir.clone());
-            self.tabs[tab_idx].sorted_indices.clear();
-            self.tabs[tab_idx].selected.clear();
+            let is_refresh = self.tabs[tab_idx].snapshot.dir.as_ref() == &dir
+                && !self.tabs[tab_idx].snapshot.entries.is_empty();
+            let effective_restore = restore.or_else(|| {
+                if is_refresh {
+                    let sel = self.selected_paths();
+                    let sy = f32::from(self.tabs[tab_idx].scroll_handle.0.borrow().base_handle.offset().y);
+                    Some((sy, sel))
+                } else {
+                    None
+                }
+            });
 
             let (done_tx, done_rx) =
                 async_channel::bounded::<(Result<(), String>, Option<nautilus_core::GitRepoInfo>)>(1);
@@ -583,7 +591,14 @@ impl NautilusWindow {
                 .detach();
 
             cx.spawn(async move |this, cx| {
+                // On refresh of the same directory, keep the current snapshot visible and
+                // swap atomically on completion to prevent blank-screen flickering.
+                let mut staged_entries: Vec<FileEntry> = Vec::new();
+                let mut staged_dirs = 0usize;
+                let mut staged_files = 0usize;
+                let mut staged_bytes = 0u64;
                 let mut first_batch = true;
+
                 while let Ok(progress) = batch_rx.recv().await {
                     match progress {
                         ScanProgress::Batch {
@@ -601,25 +616,31 @@ impl NautilusWindow {
                                     e.flags.insert(nautilus_core::EntryFlags::IS_STARRED);
                                 }
                             }
-                            let _ = this.update(cx, |win, cx| {
-                                let Some(tab) = win.tabs.iter_mut().find(|t| t.id == tab_id) else {
-                                    return;
-                                };
-                                if first_batch {
-                                    tab.snapshot.entries.clear();
-                                    tab.snapshot.dir_count = 0;
-                                    tab.snapshot.file_count = 0;
-                                    tab.snapshot.total_bytes = 0;
-                                    first_batch = false;
-                                }
-                                tab.snapshot.entries.extend(entries);
-                                tab.snapshot.dir_count += dir_count;
-                                tab.snapshot.file_count += file_count;
-                                tab.snapshot.total_bytes =
-                                    tab.snapshot.total_bytes.saturating_add(total_bytes);
-                                tab.recompute_sort(win.prefs.sort, win.prefs.show_hidden);
-                                cx.notify();
-                            });
+                            if is_refresh {
+                                staged_entries.extend(entries);
+                                staged_dirs += dir_count;
+                                staged_files += file_count;
+                                staged_bytes = staged_bytes.saturating_add(total_bytes);
+                            } else {
+                                let _ = this.update(cx, |win, cx| {
+                                    let Some(tab) = win.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                                        return;
+                                    };
+                                    if first_batch {
+                                        tab.snapshot = DirSnapshot::empty(dir.clone());
+                                        tab.sorted_indices.clear();
+                                        tab.selected.clear();
+                                        first_batch = false;
+                                    }
+                                    tab.snapshot.entries.extend(entries);
+                                    tab.snapshot.dir_count += dir_count;
+                                    tab.snapshot.file_count += file_count;
+                                    tab.snapshot.total_bytes =
+                                        tab.snapshot.total_bytes.saturating_add(total_bytes);
+                                    tab.recompute_sort(win.prefs.sort, win.prefs.show_hidden);
+                                    cx.notify();
+                                });
+                            }
                         }
                         ScanProgress::Finished => break,
                     }
@@ -638,8 +659,18 @@ impl NautilusWindow {
                     tab.git_info = git_info;
                     match res {
                         Ok(()) => {
+                            if is_refresh || first_batch {
+                                tab.snapshot = DirSnapshot {
+                                    dir: Arc::new(dir.clone()),
+                                    entries: staged_entries,
+                                    total_bytes: staged_bytes,
+                                    dir_count: staged_dirs,
+                                    file_count: staged_files,
+                                };
+                                tab.recompute_sort(win.prefs.sort, win.prefs.show_hidden);
+                            }
                             tab.error = None;
-                            if let Some((scroll_y, sel_paths)) = restore {
+                            if let Some((scroll_y, sel_paths)) = effective_restore {
                                 if !sel_paths.is_empty() {
                                     let parent_dir = tab.snapshot.dir.as_ref();
                                     for (didx, &raw_idx) in tab.sorted_indices.iter().enumerate() {
@@ -671,7 +702,6 @@ impl NautilusWindow {
                 });
             })
             .detach();
-            cx.notify();
             return;
         }
 
